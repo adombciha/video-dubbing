@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
-import {AudioSegments, RATE, captureOptions} from '../live/audio.mjs';
+import {AudioSegments, MAX_SEGMENT_SAMPLES, PROTOCOL, RATE, captureOptions} from '../live/audio.mjs';
 
 test('silent capture produces no segments and speech buffers stay bounded', () => {
   const audio = [];
@@ -120,7 +120,7 @@ function harness({rejectPiP = false, rejectShare = false} = {}) {
       streams.push(stream);
       return stream;
     }}},
-    WebSocket: Socket, AudioContext, AudioWorkletNode, AudioSegments, RATE, captureOptions, Int16Array, URL,
+    WebSocket: Socket, AudioContext, AudioWorkletNode, AudioSegments, PROTOCOL, RATE, captureOptions, Int16Array, URL,
   });
   const code = readFileSync(new URL('../live/app.js', import.meta.url), 'utf8').replace(/^import[^\n]*\n/, '');
   vm.runInContext(code, context);
@@ -132,7 +132,7 @@ async function begin(h) {
   await h.nodes.start.handlers.click();
   const socket = h.sockets.at(-1);
   socket.onopen();
-  await socket.onmessage({data: JSON.stringify({type: 'ready'})});
+  await socket.onmessage({data: JSON.stringify(PROTOCOL.server.ready)});
   return socket;
 }
 
@@ -154,15 +154,14 @@ test('sharing opens a compact floating bar and stop returns it to the main page'
   assert.deepEqual(JSON.parse(socket.sent[0]), {source: 'ja', target: 'en'});
   speech(h);
   assert.equal(typeof socket.sent[1], 'object');
-  await socket.onmessage({data: JSON.stringify({type: 'result', text: '<b>Hello</b>', source: 'こんにちは',
-    seconds: 0.2, asr_seconds: 0.1, translation_seconds: 0.1, audio_seconds: 5})});
+  await socket.onmessage({data: JSON.stringify({...PROTOCOL.server.result, text: '<b>Hello</b>', source: 'こんにちは'})});
   assert.equal(h.nodes.caption.textContent, '<b>Hello</b>');
   assert.equal(h.nodes.original.textContent, 'こんにちは');
   assert.match(h.nodes.metrics.textContent, /辨識 0.1 秒/);
   assert.match(h.nodes.metrics.textContent, /翻譯 0.1 秒/);
   assert.match(h.nodes.metrics.textContent, /25.0×/);
   h.nodes.stop.handlers.click();
-  assert.equal(socket.sent.at(-1), 'stop');
+  assert.equal(socket.sent.at(-1), PROTOCOL.client.stop);
   socket.close();
   assert(h.streams[0].getTracks().every(track => track.stopped));
   assert(h.contexts[0].closed);
@@ -187,12 +186,11 @@ test('failed translation shows the source and the next segment still translates'
   const h = harness();
   const socket = await begin(h);
   speech(h, 100);
-  const result = {type: 'result', seconds: 0.2, asr_seconds: 0.1, translation_seconds: 0.1, audio_seconds: 5};
-  await socket.onmessage({data: JSON.stringify({...result, text: '', source: 'Hello', translation_failed: true})});
+  await socket.onmessage({data: JSON.stringify({...PROTOCOL.server.result, text: '', source: 'Hello', translation_failed: true})});
   assert.match(h.nodes.caption.textContent, /翻譯失敗.*Hello/);
   assert.equal(h.nodes.caption.lang, 'en');
   assert.equal(socket.sent.filter(value => typeof value === 'object').length, 2);
-  await socket.onmessage({data: JSON.stringify({...result, text: '再見', source: 'Goodbye'})});
+  await socket.onmessage({data: JSON.stringify({...PROTOCOL.server.result, text: '再見', source: 'Goodbye'})});
   assert.equal(h.nodes.caption.textContent, '再見');
   assert.equal(h.nodes.caption.lang, 'zh-Hant');
 });
@@ -203,11 +201,11 @@ test('backlog stops capture and finishes all already captured segments', async (
   speech(h, 200);
   assert(h.streams[0].getTracks().every(track => track.stopped));
   for (let i = 0; i < 4; i++) {
-    await socket.onmessage({data: JSON.stringify({type: 'result', text: '字幕', source: 'speech', seconds: 8,
+    await socket.onmessage({data: JSON.stringify({...PROTOCOL.server.result, text: '字幕', source: 'speech', seconds: 8,
       asr_seconds: 5, translation_seconds: 3, audio_seconds: 5})});
   }
   assert.equal(socket.sent.filter(value => typeof value === 'object').length, 4);
-  assert.equal(socket.sent.at(-1), 'stop');
+  assert.equal(socket.sent.at(-1), PROTOCOL.client.stop);
   socket.close();
   assert.match(h.nodes.status.textContent, /處理速度不足/);
 });
@@ -220,10 +218,27 @@ test('stop sends a short final phrase without waiting for the minimum chunk leng
   const chunks = socket.sent.filter(value => typeof value === 'object');
   assert.equal(chunks.length, 1);
   assert.equal(new Int16Array(chunks[0]).length, 8000);
-  await socket.onmessage({data: JSON.stringify({type: 'result', text: '', source: '', seconds: 0.1,
+  await socket.onmessage({data: JSON.stringify({...PROTOCOL.server.result, text: '', source: '', seconds: 0.1,
     asr_seconds: 0.1, translation_seconds: 0, audio_seconds: 0.5})});
   assert.match(h.nodes.metrics.textContent, /翻譯 0 秒/);
-  assert.equal(socket.sent.at(-1), 'stop');
+  assert.equal(socket.sent.at(-1), PROTOCOL.client.stop);
+  socket.close();
+});
+
+test('frontend constants and language options come from the protocol', async () => {
+  assert.equal(RATE, PROTOCOL.sample_rate);
+  assert(MAX_SEGMENT_SAMPLES * 2 <= PROTOCOL.sample_rate * PROTOCOL.chunk.server_max_seconds * 2);
+  const html = readFileSync(new URL('../live/index.html', import.meta.url), 'utf8');
+  for (const id of ['source', 'target']) {
+    const match = html.match(new RegExp(`<select id="${id}">([\\s\\S]*?)</select>`));
+    assert(match, `missing select #${id}`);
+    const values = Array.from(match[1].matchAll(/<option value="([^"]+)">/g), m => m[1]);
+    assert.equal(values.length, PROTOCOL.languages.length);
+    assert.deepEqual(new Set(values), new Set(PROTOCOL.languages));
+  }
+  const h = harness();
+  const socket = await begin(h);
+  assert.deepEqual(Object.keys(JSON.parse(socket.sent[0])), Object.keys(PROTOCOL.client.config));
   socket.close();
 });
 

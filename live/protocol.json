@@ -1,0 +1,16 @@
+{
+  "sample_rate": 16000,
+  "languages": ["zh", "en", "ja"],
+  "chunk": {"browser_max_seconds": 5, "server_max_seconds": 6, "server_min_bytes": 320},
+  "client": {
+    "config": {"source": "en", "target": "zh"},
+    "stop": "stop"
+  },
+  "server": {
+    "loading": {"type": "loading", "message": "準備模型中，完成後再播放來源內容。"},
+    "ready": {"type": "ready"},
+    "error": {"type": "error", "message": "音訊片段格式或長度不符，請重新開始收音。"},
+    "result": {"type": "result", "source": "Hello", "text": "你好", "translation_failed": false,
+               "asr_seconds": 0.1, "translation_seconds": 0.1, "seconds": 0.2, "audio_seconds": 5}
+  }
+}

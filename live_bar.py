@@ -20,10 +20,12 @@ from fastapi.staticfiles import StaticFiles
 
 from dubbing import DubbingError, Settings, load_whisper, ollama_request
 
-LANGUAGES = {"zh": "繁體中文（臺灣用語）", "en": "English", "ja": "日本語"}
-RATE = 16000
-MAX_PCM_BYTES = RATE * 6 * 2
 ASSETS = Path(__file__).resolve().parent / "live"
+PROTOCOL = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
+LANGUAGES = {"zh": "繁體中文（臺灣用語）", "en": "English", "ja": "日本語"}
+RATE = PROTOCOL["sample_rate"]
+MAX_PCM_BYTES = RATE * PROTOCOL["chunk"]["server_max_seconds"] * 2
+MIN_PCM_BYTES = PROTOCOL["chunk"]["server_min_bytes"]
 LOGGER = logging.getLogger(__name__)
 
 
@@ -32,7 +34,7 @@ class SegmentTranslationError(DubbingError):
 
 
 def decode_audio(data):
-    if not isinstance(data, bytes) or not 320 <= len(data) <= MAX_PCM_BYTES or len(data) % 2:
+    if not isinstance(data, bytes) or not MIN_PCM_BYTES <= len(data) <= MAX_PCM_BYTES or len(data) % 2:
         raise DubbingError("音訊片段格式或長度不符，請重新開始收音。")
     return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
 
@@ -248,7 +250,7 @@ def create_app(settings=None):
                     message = await websocket.receive()
                     if message["type"] == "websocket.disconnect":
                         break
-                    if message.get("text") == "stop":
+                    if message.get("text") == PROTOCOL["client"]["stop"]:
                         break
                     audio = decode_audio(message.get("bytes"))
                     result = await run_engine(engine.process, audio)
