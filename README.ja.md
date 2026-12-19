@@ -206,7 +206,7 @@ Ollama を共有するバックグラウンドジョブも、キュー待ちの�
 | `OLLAMA_URL` | `multi-agents` の設定を使用。設定がなければ `http://localhost:11434` |
 | `OLLAMA_MODEL` | `multi-agents` の設定を使用。設定がなければ `gemma4:latest` |
 | `WHISPER_MODEL` | `small`。ローカルモデルのパスも指定可能。切り替え後は先に `download-asr` を実行 |
-| `ASR_DEVICE` | `auto`。`cpu` または `cuda` も指定可能。CPU は int8、CUDA は float16 を使用 |
+| `ASR_DEVICE` | `auto`。`cpu` または `cuda` も指定可能。CPU は常に int8、CUDA は吹き替え動画の処理では float16、リアルタイム字幕では int8_float16 を使用 |
 | `COSYVOICE_PYTHON` | メインプログラムと同じ Python。上記の手順でインストールした場合は `.venv-cosyvoice/bin/python` を指定 |
 | `COSYVOICE_ROOT` | `vendor/CosyVoice` の絶対パス |
 | `COSYVOICE_MODEL_DIR` | `models/Fun-CosyVoice3-0.5B` の絶対パス |

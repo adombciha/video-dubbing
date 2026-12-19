@@ -204,7 +204,7 @@ The table lists defaults when you run Python directly. With `start.sh`, translat
 | `OLLAMA_URL` | Uses the `multi-agents` setting when available, otherwise `http://localhost:11434` |
 | `OLLAMA_MODEL` | Uses the `multi-agents` setting when available, otherwise `gemma4:latest` |
 | `WHISPER_MODEL` | `small`. Accepts a local model path. Run `download-asr` after changing models. |
-| `ASR_DEVICE` | `auto`. Also accepts `cpu` or `cuda`. CPU uses int8 and CUDA uses float16. |
+| `ASR_DEVICE` | `auto`. Also accepts `cpu` or `cuda`. CPU always uses int8. CUDA uses float16 for video dubbing and int8_float16 for live captions. |
 | `COSYVOICE_PYTHON` | The main app's Python. Point it to `.venv-cosyvoice/bin/python` after the installation above. |
 | `COSYVOICE_ROOT` | Absolute path to `vendor/CosyVoice` |
 | `COSYVOICE_MODEL_DIR` | Absolute path to `models/Fun-CosyVoice3-0.5B` |
