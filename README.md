@@ -204,7 +204,7 @@ cd ~/video-dubbing
 | `OLLAMA_URL` | 沿用 `multi-agents`，否則 `http://localhost:11434` |
 | `OLLAMA_MODEL` | 沿用 `multi-agents`，否則 `gemma4:latest` |
 | `WHISPER_MODEL` | `small`，也可使用本機模型路徑；切換後先執行 `download-asr` |
-| `ASR_DEVICE` | `auto`，也可設 `cpu` 或 `cuda`；CPU 使用 int8，CUDA 使用 float16 |
+| `ASR_DEVICE` | `auto`，也可設 `cpu` 或 `cuda`；CPU 一律 int8；CUDA 在影片配音用 float16，在即時字幕用 int8_float16 |
 | `COSYVOICE_PYTHON` | 主程式 Python；依上述步驟安裝後需指向 `.venv-cosyvoice/bin/python` |
 | `COSYVOICE_ROOT` | `vendor/CosyVoice` 的絕對路徑 |
 | `COSYVOICE_MODEL_DIR` | `models/Fun-CosyVoice3-0.5B` 的絕對路徑 |

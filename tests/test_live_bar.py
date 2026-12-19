@@ -248,6 +248,21 @@ def test_engine_reuses_medium_gpu_and_keeps_japanese_translation(monkeypatch, ac
     assert request.call_args.args[2]["keep_alive"] == 0
 
 
+def test_engine_uses_cpu_int8_without_gpu(monkeypatch):
+    factory = Mock()
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_cuda_device_count=lambda: 0))
+    request = Mock()
+    monkeypatch.setattr(live, "ollama_request", request)
+    engine = live.LiveEngine(Settings(asr_device="auto"), "en", "en")
+    engine.open()
+    request.assert_not_called()
+    assert factory.call_args.kwargs["device"] == "cpu"
+    assert factory.call_args.kwargs["compute_type"] == "int8"
+    assert factory.call_args.kwargs["local_files_only"] is True
+    assert factory.call_args.kwargs["download_root"].endswith("models/whisper")
+
+
 def test_translation_tracks_context_changes_from_other_clients(monkeypatch):
     contexts = iter([32768, 4096])
     def response(settings, endpoint, payload=None, timeout=180):

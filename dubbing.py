@@ -24,6 +24,7 @@ from pathlib import Path
 from cosyvoice_worker import RESPONSE_PREFIX, timed_phase
 
 ROOT = Path(__file__).resolve().parent
+WHISPER_DIR = ROOT / "models/whisper"
 SAMPLE_RATE = 24000
 MAX_DURATION = 300
 MAX_BYTES = 1024**3
@@ -246,7 +247,7 @@ def check_environment(settings: Settings, online=True):
         model_path = Path(settings.whisper_model)
         if not model_path.is_dir():
             from faster_whisper.utils import download_model
-            model_path = Path(download_model(settings.whisper_model, cache_dir=str(ROOT / "models/whisper"), local_files_only=True))
+            model_path = Path(download_model(settings.whisper_model, cache_dir=str(WHISPER_DIR), local_files_only=True))
         ready = all((model_path / name).is_file() for name in ("config.json", "model.bin", "tokenizer.json"))
         checks.append(("Whisper 模型", ready, str(model_path)))
     except (ImportError, OSError, ValueError) as exc:
@@ -579,9 +580,21 @@ def render_job(job: Job, reference: str | None, settings: Settings, progress=lam
     return output, translated_srt, source_srt
 
 
+def load_whisper(model, device, cuda_compute_type):
+    """Create a local-only faster-whisper model; CPU always uses int8."""
+    from faster_whisper import WhisperModel
+
+    if device == "auto":
+        import ctranslate2
+        device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
+    return WhisperModel(
+        model, device=device, compute_type=cuda_compute_type if device == "cuda" else "int8",
+        download_root=str(WHISPER_DIR), local_files_only=True,
+    )
+
+
 def transcribe_worker(args):
     import numpy as np
-    from faster_whisper import WhisperModel
 
     # The pipeline already decodes to PCM; pass samples to avoid decoding twice.
     with wave.open(args.audio, "rb") as source:
@@ -591,12 +604,8 @@ def transcribe_worker(args):
         audio = np.frombuffer(source.readframes(frames), dtype="<i2").astype(np.float32) / 32768.0
         if not frames or audio.size != frames:
             raise DubbingError("辨識音訊為空或不完整。")
-    device = args.device
-    if device == "auto":
-        import ctranslate2
-        device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
-    model = WhisperModel(args.model, device=device, compute_type="float16" if device == "cuda" else "int8",
-                         download_root=str(ROOT / "models/whisper"), local_files_only=True)
+    # File mode is offline, so prefer float16 accuracy on GPU.
+    model = load_whisper(args.model, args.device, "float16")
     results, _ = model.transcribe(audio, language=args.language, task="transcribe", vad_filter=True, word_timestamps=True)
     segments = []
     for item in results:
@@ -626,7 +635,7 @@ def main():
             return 0 if all(ok for _, ok, _ in checks) else 1
         if args.command == "download-asr":
             from faster_whisper.utils import download_model
-            print(download_model(Settings.from_env().whisper_model, cache_dir=str(ROOT / "models/whisper")))
+            print(download_model(Settings.from_env().whisper_model, cache_dir=str(WHISPER_DIR)))
         else:
             transcribe_worker(args)
     except (DubbingError, ImportError, OSError, ValueError) as exc:

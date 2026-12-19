@@ -126,21 +126,56 @@ def test_cosyvoice_startup_failure_reports_protocol_error(monkeypatch, tmp_path,
     assert reply == {"status": "error", "error": "weights failed to load"}
 
 
-def test_whisper_worker_uses_original_language_and_cached_model(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cuda_count,device,gpu_type,expected_device,expected_compute", [
+    (0, "auto", "float16", "cpu", "int8"),
+    (1, "auto", "float16", "cuda", "float16"),
+    (1, "auto", "int8_float16", "cuda", "int8_float16"),
+    (1, "cpu", "float16", "cpu", "int8"),
+])
+def test_load_whisper_picks_device_and_compute_type(
+    monkeypatch, cuda_count, device, gpu_type, expected_device, expected_compute,
+):
+    factory = Mock()
+    get_cuda = Mock(return_value=cuda_count)
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_cuda_device_count=get_cuda))
+    model = dubbing.load_whisper("small", device, gpu_type)
+    assert model is factory.return_value
+    assert factory.call_args.args == ("small",)
+    assert factory.call_args.kwargs == {
+        "device": expected_device,
+        "compute_type": expected_compute,
+        "download_root": str(dubbing.WHISPER_DIR),
+        "local_files_only": True,
+    }
+    assert factory.call_args.kwargs["download_root"].endswith("models/whisper")
+    if device == "auto":
+        get_cuda.assert_called_once_with()
+    else:
+        get_cuda.assert_not_called()
+
+
+@pytest.mark.parametrize("cuda_count,expected_device,expected_compute", [
+    (0, "cpu", "int8"),
+    (1, "cuda", "float16"),
+])
+def test_whisper_worker_uses_original_language_and_cached_model(
+    monkeypatch, tmp_path, cuda_count, expected_device, expected_compute,
+):
     model = SimpleNamespace(transcribe=Mock(return_value=(iter([
         SimpleNamespace(start=0, end=1, text=" 你好 "), SimpleNamespace(start=1, end=2, text=" "),
     ]), None)))
     factory = Mock(return_value=model)
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
-    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_cuda_device_count=lambda: 0))
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_cuda_device_count=lambda: cuda_count))
     audio = tmp_path / "input.wav"
     with wave.open(str(audio), "wb") as target:
         target.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         target.writeframes(np.array([-32768, 0, 16384, 32767], dtype="<i2").tobytes())
     output = tmp_path / "transcript.json"
     dubbing.transcribe_worker(SimpleNamespace(device="auto", model="small", audio=str(audio), language="zh", output=str(output)))
-    assert factory.call_args.kwargs["device"] == "cpu"
-    assert factory.call_args.kwargs["compute_type"] == "int8"
+    assert factory.call_args.kwargs["device"] == expected_device
+    assert factory.call_args.kwargs["compute_type"] == expected_compute
     assert factory.call_args.kwargs["local_files_only"] is True
     model.transcribe.assert_called_once()
     samples = model.transcribe.call_args.args[0]
@@ -159,3 +194,15 @@ def test_whisper_rejects_wrong_sample_rate_and_empty_wav(tmp_path, rate, frames)
         target.writeframes(frames)
     with pytest.raises(dubbing.DubbingError, match="辨識音訊"):
         dubbing.transcribe_worker(SimpleNamespace(audio=str(audio)))
+
+
+@pytest.mark.parametrize("gpu_type", ["float16", "int8_float16"])
+def test_load_whisper_explicit_cuda_skips_ctranslate2_probe(monkeypatch, gpu_type):
+    factory = Mock()
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(
+        get_cuda_device_count=Mock(side_effect=AssertionError("must not probe"))))
+    dubbing.load_whisper("medium", "cuda", gpu_type)
+    assert factory.call_args.args == ("medium",)
+    assert factory.call_args.kwargs["device"] == "cuda"
+    assert factory.call_args.kwargs["compute_type"] == gpu_type
