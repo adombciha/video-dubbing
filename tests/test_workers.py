@@ -194,3 +194,15 @@ def test_whisper_rejects_wrong_sample_rate_and_empty_wav(tmp_path, rate, frames)
         target.writeframes(frames)
     with pytest.raises(dubbing.DubbingError, match="辨識音訊"):
         dubbing.transcribe_worker(SimpleNamespace(audio=str(audio)))
+
+
+@pytest.mark.parametrize("gpu_type", ["float16", "int8_float16"])
+def test_load_whisper_explicit_cuda_skips_ctranslate2_probe(monkeypatch, gpu_type):
+    factory = Mock()
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
+    monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(
+        get_cuda_device_count=Mock(side_effect=AssertionError("must not probe"))))
+    dubbing.load_whisper("medium", "cuda", gpu_type)
+    assert factory.call_args.args == ("medium",)
+    assert factory.call_args.kwargs["device"] == "cuda"
+    assert factory.call_args.kwargs["compute_type"] == gpu_type
