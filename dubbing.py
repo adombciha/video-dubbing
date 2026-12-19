@@ -31,6 +31,8 @@ TIMING_NAME = "dubbing-timing.jsonl"
 MAX_DURATION = 300
 MAX_BYTES = 1024**3
 MAX_SPEECH_SPEED = 1.2
+MAX_TEXT_CHARS = 4000
+REPEAT_RETRY_OPTIONS = {"temperature": 0.2, "repeat_penalty": 1.1}
 DIRECTIONS = {"中文 → 英文": ("zh", "en"), "英文 → 繁體中文": ("en", "zh")}
 TARGET_LANGUAGES = {"en": "natural spoken English", "zh": "自然口語的繁體中文（臺灣用語）", "ja": "自然な話し言葉の日本語"}
 MEDIA_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
@@ -241,6 +243,19 @@ def ollama_request(settings: Settings, endpoint: str, payload=None, timeout=180)
         raise DubbingError(f"Ollama 請求失敗（{settings.ollama_url}）：{exc}") from exc
 
 
+def classify_ollama_error(exc: DubbingError) -> str | None:
+    """Return "think_unsupported", "repeat_limit" or None for an ollama_request failure."""
+    cause = exc.__cause__
+    if not isinstance(cause, urllib.error.HTTPError):
+        return None
+    message = str(exc).lower()
+    if cause.code == 400 and "think" in message:
+        return "think_unsupported"
+    if cause.code == 500 and "token repeat limit reached" in message:
+        return "repeat_limit"
+    return None
+
+
 def check_environment(settings: Settings, online=True):
     checks = []
     for label, executable in (("FFmpeg", settings.ffmpeg), ("ffprobe", settings.ffprobe)):
@@ -330,7 +345,7 @@ def translate_segments(segments: list[Segment], target_language: str, settings: 
         schema = {
             "type": "object", "properties": {"segments": {"type": "array", "minItems": len(batch), "maxItems": len(batch), "items": {
                 "type": "object", "properties": {"id": {"type": "integer", "enum": ids},
-                "text": {"type": "string", "minLength": 1, "maxLength": 4000}},
+                "text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_CHARS}},
                 "required": ["id", "text"], "additionalProperties": False,
             }}}, "required": ["segments"], "additionalProperties": False,
         }
@@ -352,8 +367,12 @@ def translate_segments(segments: list[Segment], target_language: str, settings: 
             try:
                 response = ollama_request(settings, "/api/chat", payload)
             except DubbingError as exc:
-                if attempt == 0 and isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code == 400 and "think" in str(exc).lower():
+                kind = classify_ollama_error(exc)
+                if attempt == 0 and kind == "think_unsupported":
                     payload.pop("think", None)
+                    continue
+                if attempt == 0 and kind == "repeat_limit":
+                    payload["options"] = {**payload["options"], **REPEAT_RETRY_OPTIONS}
                     continue
                 raise
             try:
@@ -365,7 +384,7 @@ def translate_segments(segments: list[Segment], target_language: str, settings: 
                     if type(row["id"]) is not int or row["id"] != source.id:
                         raise ValueError("segment id")
                     value = row["text"]
-                    if not isinstance(value, str) or not value.strip() or len(value) > 4000:
+                    if not isinstance(value, str) or not value.strip() or len(value) > MAX_TEXT_CHARS:
                         raise ValueError("empty or excessive text")
                     translations.append(value.strip())
             except (KeyError, TypeError, ValueError) as exc:
@@ -418,8 +437,8 @@ def apply_edits(job: Job, rows):
     for segment, row in zip(job.segments, rows):
         if not isinstance(row, (list, tuple)) or len(row) != 4 or str(row[0]) != str(segment.id):
             raise DubbingError("段落編號不可更改或重排。")
-        if any(not isinstance(value, str) or len(value) > 4000 for value in row[2:]) or not row[2].strip():
-            raise DubbingError(f"第 {segment.id} 段原文不可空白，原文及譯文各限 4000 字。")
+        if any(not isinstance(value, str) or len(value) > MAX_TEXT_CHARS for value in row[2:]) or not row[2].strip():
+            raise DubbingError(f"第 {segment.id} 段原文不可空白，原文及譯文各限 {MAX_TEXT_CHARS} 字。")
         edited.append(Segment(segment.id, segment.start, segment.end, row[2].strip(), row[3].strip()))
     job.segments = edited
     job.save()

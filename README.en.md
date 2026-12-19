@@ -94,7 +94,7 @@ Install a model that supports text chat and JSON output. The app never downloads
 
 `gemma4:e2b` and `gemma4:latest` are different tags. If the Windows IP changes, override the address with `OLLAMA_URL`.
 
-Translation requests try to disable thinking to reduce latency for short segments and fall back to the model's default mode when it lacks that option. The app checks each batch for the correct segment count, IDs and order, and for nonempty translations. It requests a correction if validation fails and makes at most one extra call per batch. If validation still fails, it stops before applying any partial results.
+Translation requests try to disable thinking to reduce latency for short segments and fall back to the model's default mode when it lacks that option. The app checks each batch for the correct segment count, IDs and order, and for nonempty translations. It requests a correction if validation fails and makes at most one extra call per batch. If Ollama stops on repeated output (`token repeat limit reached`), the app uses that same extra call to retry with a repeat penalty. If validation still fails, it stops before applying any partial results.
 
 ## 4. Start and use the app
 
