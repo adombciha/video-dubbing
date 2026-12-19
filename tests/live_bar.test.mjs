@@ -268,3 +268,23 @@ test('worklet mixes channels to PCM16 without audible output', () => {
   assert.equal(new Int16Array(messages[0]).length, 1600);
   assert.equal(new Int16Array(messages[0])[0], 16384);
 });
+
+test('protocol values keep the numbers the browser and server agreed on', () => {
+  assert.equal(PROTOCOL.sample_rate, 16000);
+  assert.equal(RATE, 16000);
+  assert.equal(MAX_SEGMENT_SAMPLES, 80000);
+  assert.equal(PROTOCOL.client.stop, 'stop');
+  assert.deepEqual(PROTOCOL.languages, ['zh', 'en', 'ja']);
+  assert.deepEqual(PROTOCOL.client.config, {source: 'en', target: 'zh'});
+  for (const [kind, example] of Object.entries(PROTOCOL.server)) assert.equal(example.type, kind);
+});
+
+test('every segment the browser emits fits the server chunk limit from the protocol', () => {
+  const audio = [];
+  const segments = new AudioSegments(value => audio.push(value));
+  for (let i = 0; i < 400; i++) segments.push(new Int16Array(1600).fill(1000));
+  segments.flush();
+  assert(audio.length > 1);
+  const serverMaxBytes = PROTOCOL.sample_rate * PROTOCOL.chunk.server_max_seconds * 2;
+  assert(audio.every(chunk => chunk.byteLength <= serverMaxBytes));
+});
