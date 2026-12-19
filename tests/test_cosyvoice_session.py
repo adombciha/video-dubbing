@@ -4,15 +4,18 @@ from dataclasses import replace
 
 import pytest
 
+import cosyvoice_protocol
 import dubbing
 
 
 @pytest.fixture
 def session(tmp_path, monkeypatch):
     worker = tmp_path / "cosyvoice_worker.py"
+    prefix = repr(cosyvoice_protocol.RESPONSE_PREFIX)
     worker.write_text('''import json, os, sys, time
+PREFIX = ''' + prefix + '''
 def reply(**data):
-    print("DUBBING_RESPONSE " + json.dumps(data), flush=True)
+    print(PREFIX + json.dumps(data), flush=True)
 print("startup output", flush=True)
 print("worker warning", file=sys.stderr, flush=True)
 reply(status="ready")
@@ -27,7 +30,7 @@ for line in sys.stdin:
     if mode == "timeout":
         time.sleep(30)
     if mode == "malformed":
-        print("DUBBING_RESPONSE invalid-json", flush=True)
+        print(PREFIX + "invalid-json", flush=True)
         continue
     open(path + ".handled", "w").write(str(os.getpid()))
     reply(status="done", request="wrong-request" if mode == "mismatch" else path)

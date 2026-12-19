@@ -21,11 +21,11 @@ import wave
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from cosyvoice_worker import RESPONSE_PREFIX, timed_phase
+import cosyvoice_protocol as protocol
 
 ROOT = Path(__file__).resolve().parent
 WHISPER_DIR = ROOT / "models/whisper"
-SAMPLE_RATE = 24000
+SAMPLE_RATE = protocol.SAMPLE_RATE
 MAX_DURATION = 300
 MAX_BYTES = 1024**3
 MAX_SPEECH_SPEED = 1.2
@@ -136,11 +136,11 @@ class CosyVoiceSession:
 
     def __enter__(self):
         try:
-            self.log = (self.folder / "cosyvoice.log").open("a", encoding="utf-8", buffering=1)
+            self.log = (self.folder / protocol.LOG_NAME).open("a", encoding="utf-8", buffering=1)
             self.process = subprocess.Popen(
                 [self.settings.cosyvoice_python, "-u", str(ROOT / "cosyvoice_worker.py"), "--serve",
                  "--root", str(self.settings.cosyvoice_root), "--model", str(self.settings.cosyvoice_model),
-                 "--timings", str(self.folder / "cosyvoice-timing.jsonl")],
+                 "--timings", str(self.folder / protocol.TIMING_NAME)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8",
             )
             self.reader = threading.Thread(target=self._read_output, daemon=True)
@@ -156,10 +156,11 @@ class CosyVoiceSession:
     def _read_output(self):
         try:
             for line in self.process.stdout:
-                if line.startswith(RESPONSE_PREFIX):
-                    self.responses.put(line[len(RESPONSE_PREFIX):])
-                else:
+                payload = protocol.parse_reply(line)
+                if payload is None:
                     self.log.write(line)
+                else:
+                    self.responses.put(payload)
         finally:
             self.responses.put(None)
 
@@ -167,9 +168,9 @@ class CosyVoiceSession:
         try:
             line = self.responses.get(timeout=self.timeout)
         except queue.Empty as exc:
-            raise DubbingError(f"CosyVoice 超過 {self.timeout} 秒未回應；紀錄：{self.folder / 'cosyvoice.log'}") from exc
+            raise DubbingError(f"CosyVoice 超過 {self.timeout} 秒未回應；紀錄：{self.folder / protocol.LOG_NAME}") from exc
         if line is None:
-            detail = (self.folder / "cosyvoice.log").read_text(encoding="utf-8", errors="replace")[-1800:]
+            detail = (self.folder / protocol.LOG_NAME).read_text(encoding="utf-8", errors="replace")[-1800:]
             raise DubbingError(f"CosyVoice 工作程序已結束：\n{detail}")
         try:
             response = json.loads(line)
@@ -183,10 +184,10 @@ class CosyVoiceSession:
     def synthesize(self, request: Path):
         request = request.resolve()
         try:
-            self.process.stdin.write(json.dumps({"request": str(request)}) + "\n")
+            self.process.stdin.write(protocol.format_request(request))
             self.process.stdin.flush()
         except (OSError, ValueError) as exc:
-            raise DubbingError(f"無法傳送 CosyVoice 工作；請查看 {self.folder / 'cosyvoice.log'}") from exc
+            raise DubbingError(f"無法傳送 CosyVoice 工作；請查看 {self.folder / protocol.LOG_NAME}") from exc
         if not self.ready:
             self._receive("ready")
             self.ready = True
@@ -539,18 +540,18 @@ def render_job(job: Job, reference: str | None, settings: Settings, progress=lam
     if not 3 <= prompt_frames / SAMPLE_RATE <= 15.01:
         raise DubbingError("參考聲音需要 3–15 秒清楚人聲，請另外上傳參考音檔。")
     pending = job.segments
-    clips = [folder / f"speech-{segment.id}.wav" for segment in job.segments]
+    clips = [folder / protocol.speech_name(segment.id) for segment in job.segments]
     with CosyVoiceSession(settings, folder) as voice:
         for attempt in range(3):
             attempt_folder = folder if attempt == 0 else folder / f"retry-{attempt}"
             attempt_folder.mkdir(exist_ok=True)
-            request = attempt_folder / "tts-request.json"
+            request = attempt_folder / protocol.REQUEST_NAME
             atomic_json(request, {"reference": str(prompt), "segments": [asdict(segment) for segment in pending]})
             progress(0.15 + attempt * 0.2, "載入模型並產生配音（可能需要數分鐘）" if attempt == 0
                      else f"第 {attempt}/2 輪：沿用模型重配 {len(pending)} 段超時語音")
             voice.synthesize(request)
             for segment in pending:
-                clips[segment.id - 1] = attempt_folder / f"speech-{segment.id}.wav"
+                clips[segment.id - 1] = attempt_folder / protocol.speech_name(segment.id)
             progress(0.25 + attempt * 0.2, "檢查長度與對齊配音")
             try:
                 audio, ends = assemble_audio(job, clips, folder, settings)
@@ -561,7 +562,7 @@ def render_job(job: Job, reference: str | None, settings: Settings, progress=lam
                     raise SpeechTimingError("已自動縮句並重新配音兩輪，原譯文保留。\n" + str(exc), exc.timing) from exc
                 pending = [segment for segment in job.segments if segment.id in exc.timing]
                 progress(0.3 + attempt * 0.2, f"自動縮短 {len(pending)} 段超時譯文（第 {attempt + 1}/2 輪）")
-                with timed_phase(folder / "cosyvoice-timing.jsonl", "shorten", attempt=attempt + 1):
+                with protocol.timed_phase(folder / protocol.TIMING_NAME, "shorten", attempt=attempt + 1):
                     translate_segments(pending, job.target_language, settings, timing=exc.timing)
             else:
                 break

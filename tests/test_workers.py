@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+import cosyvoice_protocol
 import cosyvoice_worker
 import dubbing
 
@@ -76,7 +77,7 @@ def test_cosyvoice_session_reuses_model_reference_and_parks_between_requests(mon
     modules.model.inference_cross_lingual.side_effect = lambda *a, **k: iter([{"tts_speech": modules.chunks[0]}])
     modules.torch.cuda = SimpleNamespace(is_available=lambda: cuda, synchronize=Mock(), empty_cache=Mock())
     modules.torch.is_tensor = lambda value: isinstance(value, Mock)
-    original_reply = cosyvoice_worker.reply
+    original_reply = cosyvoice_protocol.reply
 
     def check_reply(stream, status, **details):
         if status == "done" and cuda:
@@ -85,7 +86,7 @@ def test_cosyvoice_session_reuses_model_reference_and_parks_between_requests(mon
             assert modules.torch.cuda.empty_cache.call_count == modules.model.inference_cross_lingual.call_count
         original_reply(stream, status, **details)
 
-    monkeypatch.setattr(cosyvoice_worker, "reply", check_reply)
+    monkeypatch.setattr(cosyvoice_protocol, "reply", check_reply)
     requests = []
     for index in range(2):
         folder = tmp_path / str(index)
@@ -98,7 +99,7 @@ def test_cosyvoice_session_reuses_model_reference_and_parks_between_requests(mon
     monkeypatch.setattr(sys, "argv", ["cosyvoice_worker.py", "--root", str(tmp_path), "--model", str(tmp_path),
                                      "--serve", "--timings", str(timings)])
     cosyvoice_worker.main()
-    replies = [json.loads(line.removeprefix(cosyvoice_worker.RESPONSE_PREFIX)) for line in capsys.readouterr().out.splitlines()]
+    replies = [json.loads(line.removeprefix(cosyvoice_protocol.RESPONSE_PREFIX)) for line in capsys.readouterr().out.splitlines()]
     assert [item["status"] for item in replies] == ["ready", "done", "done"]
     assert [item["request"] for item in replies[1:]] == [str(path) for path in requests]
     modules.factory.assert_called_once()
@@ -122,7 +123,7 @@ def test_cosyvoice_startup_failure_reports_protocol_error(monkeypatch, tmp_path,
     with pytest.raises(RuntimeError, match="weights failed"):
         cosyvoice_worker.main()
     result = capsys.readouterr()
-    reply = json.loads(result.out.removeprefix(cosyvoice_worker.RESPONSE_PREFIX))
+    reply = json.loads(result.out.removeprefix(cosyvoice_protocol.RESPONSE_PREFIX))
     assert reply == {"status": "error", "error": "weights failed to load"}
 
 
