@@ -26,6 +26,8 @@ import cosyvoice_protocol as protocol
 ROOT = Path(__file__).resolve().parent
 WHISPER_DIR = ROOT / "models/whisper"
 SAMPLE_RATE = protocol.SAMPLE_RATE
+# Main-program timing log; worker timings go to protocol.TIMING_NAME.
+TIMING_NAME = "dubbing-timing.jsonl"
 MAX_DURATION = 300
 MAX_BYTES = 1024**3
 MAX_SPEECH_SPEED = 1.2
@@ -562,7 +564,7 @@ def render_job(job: Job, reference: str | None, settings: Settings, progress=lam
                     raise SpeechTimingError("已自動縮句並重新配音兩輪，原譯文保留。\n" + str(exc), exc.timing) from exc
                 pending = [segment for segment in job.segments if segment.id in exc.timing]
                 progress(0.3 + attempt * 0.2, f"自動縮短 {len(pending)} 段超時譯文（第 {attempt + 1}/2 輪）")
-                with protocol.timed_phase(folder / protocol.TIMING_NAME, "shorten", attempt=attempt + 1):
+                with protocol.timed_phase(folder / TIMING_NAME, "shorten", attempt=attempt + 1):
                     translate_segments(pending, job.target_language, settings, timing=exc.timing)
             else:
                 break
