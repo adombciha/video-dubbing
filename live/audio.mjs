@@ -1,5 +1,7 @@
-export const RATE = 16000;
-export const MAX_SEGMENT_SAMPLES = RATE * 5;
+import protocol from './protocol.json' with {type: 'json'};
+export const PROTOCOL = protocol;
+export const RATE = protocol.sample_rate;
+export const MAX_SEGMENT_SAMPLES = RATE * protocol.chunk.browser_max_seconds;
 const MIN_SEGMENT_SAMPLES = RATE * 3;
 
 export function captureOptions(source, mute) {

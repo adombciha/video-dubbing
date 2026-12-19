@@ -31,7 +31,7 @@ def client(monkeypatch):
             self.source, self.target = source, target
             self.open = Mock()
             self.close = Mock()
-            self.process = Mock(return_value={"type": "result", "source": "Hello", "text": "你好", "seconds": 0.1})
+            self.process = Mock(return_value={**live.PROTOCOL["server"]["result"], "source": "Hello", "text": "你好"})
             engines.append(self)
 
     monkeypatch.setattr(live, "LiveEngine", Engine)
@@ -88,9 +88,53 @@ def test_audio_decoding_checks_size_and_keeps_pcm_values():
     samples = np.tile(np.array([-32768, 0, 16384, 32767], dtype="<i2"), 100)
     audio = live.decode_audio(samples.tobytes())
     np.testing.assert_allclose(audio[:4], [-1, 0, 0.5, 32767 / 32768])
-    for data in (None, b"", b"x" * 321, bytes(live.MAX_PCM_BYTES + 2)):
+    assert len(live.decode_audio(bytes(live.MIN_PCM_BYTES))) == live.MIN_PCM_BYTES // 2
+    for data in (None, b"", bytes(live.MIN_PCM_BYTES - 2), b"x" * 321, bytes(live.MAX_PCM_BYTES + 2)):
         with pytest.raises(DubbingError):
             live.decode_audio(data)
+
+
+def test_protocol_examples_are_self_consistent_and_match_constants():
+    for kind, example in live.PROTOCOL["server"].items():
+        assert example["type"] == kind
+    assert list(live.LANGUAGES) == live.PROTOCOL["languages"]
+    assert live.RATE == 16000
+    assert live.MAX_PCM_BYTES == 16000 * 6 * 2
+    assert live.MIN_PCM_BYTES == 320
+    assert live.parse_config(json.dumps(live.PROTOCOL["client"]["config"])) == ("en", "zh")
+    assert live.PROTOCOL["chunk"]["browser_max_seconds"] < live.PROTOCOL["chunk"]["server_max_seconds"]
+
+
+def test_server_messages_match_protocol(client):
+    app, _ = client
+    with connect(app) as socket:
+        socket.send_json(live.PROTOCOL["client"]["config"])
+        loading = socket.receive_json()
+        ready = socket.receive_json()
+        assert loading["type"] == "loading"
+        assert set(loading) == set(live.PROTOCOL["server"]["loading"])
+        assert ready["type"] == "ready"
+        assert set(ready) == set(live.PROTOCOL["server"]["ready"])
+        socket.send_bytes(bytes(live.MIN_PCM_BYTES))
+        result = socket.receive_json()
+        assert result["type"] == "result"
+        assert set(result) == set(live.PROTOCOL["server"]["result"])
+        socket.send_text(live.PROTOCOL["client"]["stop"])
+        with pytest.raises(WebSocketDisconnect):
+            socket.receive_json()
+    with connect(app) as socket:
+        socket.send_json({"source": "xx", "target": "zh"})
+        error = socket.receive_json()
+        assert error["type"] == "error"
+        assert set(error) == set(live.PROTOCOL["server"]["error"])
+
+
+def test_protocol_file_is_served_as_json(client):
+    app, _ = client
+    response = app.get("/static/protocol.json")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == live.PROTOCOL
 
 
 @pytest.mark.parametrize("source,target", list(product(live.LANGUAGES, repeat=2)))
@@ -296,6 +340,7 @@ def test_live_timings_include_lazy_asr_iteration_and_translation(monkeypatch):
     engine.whisper = SimpleNamespace(transcribe=transcribe)
     engine.translate = translate
     result = engine.process(np.ones(live.RATE * 3, dtype=np.float32))
+    assert set(result) == set(live.PROTOCOL["server"]["result"])
     assert result["asr_seconds"] == 0.75
     assert result["translation_seconds"] == 0.25
     assert result["seconds"] == 1
@@ -380,3 +425,53 @@ def test_audio_frontend_self_checks():
     result = subprocess.run(["node", "--test", str(Path(__file__).with_name("live_bar.test.mjs"))],
                             capture_output=True, text=True, check=False, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_protocol_file_has_expected_shape_and_values():
+    protocol = json.loads((live.ASSETS / "protocol.json").read_text(encoding="utf-8"))
+    assert set(protocol) == {"sample_rate", "languages", "chunk", "client", "server"}
+    assert set(protocol["server"]) == {"loading", "ready", "error", "result"}
+    assert set(protocol["chunk"]) == {"browser_max_seconds", "server_max_seconds", "server_min_bytes"}
+    assert protocol["languages"] == ["zh", "en", "ja"]
+    assert protocol["client"]["stop"] == "stop"
+    assert protocol["chunk"]["server_max_seconds"] * protocol["sample_rate"] * 2 == live.MAX_PCM_BYTES
+
+
+def test_protocol_message_texts_match_what_the_server_sends(client):
+    app, _ = client
+    with connect(app) as socket:
+        socket.send_json(live.PROTOCOL["client"]["config"])
+        assert socket.receive_json() == live.PROTOCOL["server"]["loading"]
+        assert socket.receive_json() == live.PROTOCOL["server"]["ready"]
+        socket.send_bytes(b"invalid")
+        assert socket.receive_json() == live.PROTOCOL["server"]["error"]
+    with pytest.raises(DubbingError, match=live.PROTOCOL["server"]["error"]["message"]):
+        live.decode_audio(bytes(live.MIN_PCM_BYTES - 2))
+
+
+def test_websocket_chunk_limits_follow_protocol(client):
+    app, engines = client
+    with connect(app) as socket:
+        socket.send_json(live.PROTOCOL["client"]["config"])
+        socket.receive_json()
+        socket.receive_json()
+        socket.send_bytes(bytes(live.MAX_PCM_BYTES))
+        assert socket.receive_json()["type"] == "result"
+        socket.send_bytes(bytes(live.MAX_PCM_BYTES + 2))
+        assert socket.receive_json()["type"] == "error"
+    assert engines[0].process.call_count == 1
+
+
+def test_javascript_modules_are_served_next_to_the_protocol_file(client):
+    app, _ = client
+    for name in ("audio.mjs", "app.js", "protocol.json"):
+        assert app.get(f"/static/{name}").status_code == 200
+    assert "./protocol.json" in app.get("/static/audio.mjs").text
+
+
+def test_index_language_options_match_protocol():
+    import re
+    html = (live.ASSETS / "index.html").read_text(encoding="utf-8")
+    for select_id in ("source", "target"):
+        block = re.search(rf'<select id="{select_id}">(.*?)</select>', html, re.S).group(1)
+        assert set(re.findall(r'<option value="([^"]+)"', block)) == set(live.PROTOCOL["languages"])

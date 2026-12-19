@@ -1,4 +1,4 @@
-import {AudioSegments, RATE, captureOptions} from './audio.mjs';
+import {AudioSegments, PROTOCOL, RATE, captureOptions} from './audio.mjs';
 
 const elements = new Map(Array.from(document.querySelectorAll('[id]'), node => [node.id, node]));
 const element = id => elements.get(id);
@@ -36,7 +36,7 @@ function pump() {
     socket.send(queue.shift().buffer);
     status(`${stopping ? '已停止收音，完成剩餘片段' : '翻譯中'} · 等待 ${queue.length} 段`);
   } else if (stopping) {
-    socket.send('stop');
+    socket.send(PROTOCOL.client.stop);
   }
 }
 
