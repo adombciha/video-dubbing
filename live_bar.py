@@ -18,7 +18,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from dubbing import ROOT, DubbingError, Settings, ollama_request
+from dubbing import DubbingError, Settings, load_whisper, ollama_request
 
 LANGUAGES = {"zh": "繁體中文（臺灣用語）", "en": "English", "ja": "日本語"}
 RATE = 16000
@@ -58,17 +58,8 @@ class LiveEngine:
         self.no_thinking = True
 
     def open(self):
-        import ctranslate2
-        from faster_whisper import WhisperModel
-
-        device = self.settings.asr_device
-        if device == "auto":
-            device = "cuda" if ctranslate2.get_cuda_device_count() else "cpu"
-        self.whisper = WhisperModel(
-            self.settings.whisper_model, device=device,
-            compute_type="int8_float16" if device == "cuda" else "int8",
-            download_root=str(ROOT / "models/whisper"), local_files_only=True,
-        )
+        # Live mode favours latency and VRAM over accuracy: int8 weights with float16 compute on GPU.
+        self.whisper = load_whisper(self.settings.whisper_model, self.settings.asr_device, "int8_float16")
         if self.source != self.target or self.target == "zh":
             self._sync_ollama_context()
             self.ollama_loaded = True
