@@ -123,7 +123,7 @@ cd ~/video-dubbing
 
 CosyVoice 在同一次配音工作內只啟動一個子程序，模型與參考聲音特徵各準備一次，重配沿用。每輪產生語音後，權重與參考特徵移到 RAM，釋放 PyTorch 的未使用 GPU 快取，再讓 Gemma 縮句；下一輪將權重搬回 GPU。這需要額外保留模型的 RAM 空間，GPU 驅動本身的顯存仍可能占用。正常完成、失敗或逾時都會結束工作程序；下一個配音工作仍會重新載入模型。辨識仍使用獨立子程序，介面一次只執行一個模型工作。
 
-效能紀錄位於每次輸出的 `render-*/cosyvoice-timing.jsonl`，記錄 `torch_import`、`cosyvoice_import`、`model_load`、`reference`、逐句 `speech`、`park_cpu`、`resume_gpu` 與 Gemma `shorten` 的秒數。完整工作程序輸出在同目錄的 `cosyvoice.log`。比較相同影片時應計入首次載入與所有重配輪次；測試中的模擬模型不代表 RTX 4050 的實際速度，需在一般 WSL 終端機驗證。
+效能紀錄分成兩個檔案：每次輸出的 `render-*/cosyvoice-timing.jsonl` 記錄 `torch_import`、`cosyvoice_import`、`model_load`、`reference`、逐句 `speech`、`park_cpu`、`resume_gpu` 的秒數；Gemma `shorten` 的秒數記在同目錄的 `dubbing-timing.jsonl`。完整工作程序輸出在同目錄的 `cosyvoice.log`。比較相同影片時應計入首次載入與所有重配輪次；測試中的模擬模型不代表 RTX 4050 的實際速度，需在一般 WSL 終端機驗證。
 
 原影片不覆寫；原片副本、逐句文字、配音與成品保存在 `data/jobs/job-*/`。重試配音會建立新的 `render-*` 目錄，保留先前結果。這些資料不會自動清除；關閉程式後可手動刪除不需要的工作資料夾。
 

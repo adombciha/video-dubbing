@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import cosyvoice_protocol as protocol
 import dubbing as d
 
 
@@ -397,6 +398,42 @@ def test_render_shortens_only_overflow_and_limits_retries(monkeypatch, job, tmp_
     backup = json.loads((folder / "original-segments.json").read_text())
     assert [segment["target"] for segment in backup] == [segment.target for segment in before]
     assert d.wav_info(folder / "speech-1.wav") == round(durations[0] * d.SAMPLE_RATE)
+
+
+@pytest.mark.parametrize("durations", [[3, 1], [3, 3, 3]])
+def test_shorten_timing_is_written_by_main_program_only(monkeypatch, job, tmp_path, durations, fake_cosyvoice_session):
+    assert d.TIMING_NAME != protocol.TIMING_NAME
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "cosyvoice3.yaml").touch()
+    settings = replace(d.Settings(), cosyvoice_model=model)
+    requests = []
+
+    def run(command, **kwargs):
+        if command[1] == str(d.ROOT / "cosyvoice_worker.py"):
+            path = Path(command[2])
+            request = json.loads(path.read_text())
+            requests.append(request)
+            for segment in request["segments"]:
+                seconds = durations[len(requests) - 1] if segment["id"] == 1 else 0.6
+                make_wav(path.parent / f"speech-{segment['id']}.wav", seconds)
+        elif command[-1].endswith(".wav"):
+            make_wav(Path(command[-1]), 3)
+        else:
+            Path(command[-1]).write_bytes(b"rendered")
+
+    monkeypatch.setattr(d, "run_command", run)
+    monkeypatch.setattr(d, "ollama_request", Mock(return_value=translation_response([{"id": 1, "text": "Price: $100."}])))
+    if durations[-1] == 3:
+        with pytest.raises(d.SpeechTimingError):
+            d.render_job(job, None, settings)
+    else:
+        d.render_job(job, None, settings)
+    folder = next(job.folder.glob("render-*"))
+    records = [json.loads(line) for line in (folder / d.TIMING_NAME).read_text(encoding="utf-8").splitlines()]
+    assert [r["phase"] for r in records] == ["shorten"] * (len(durations) - 1)
+    assert [r["attempt"] for r in records] == list(range(1, len(durations)))
+    assert not (folder / protocol.TIMING_NAME).exists()
 
 
 @pytest.mark.parametrize("failure", ["translation", "speech", "mux"])
