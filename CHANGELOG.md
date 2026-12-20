@@ -28,3 +28,4 @@
 - 兩邊的測試都改用 `protocol.json` 的範例訊息產生假資料，並檢查伺服器實際送出的訊息欄位、`/static/protocol.json` 的 `application/json` 回應，以及 `decode_audio` 的最小長度邊界。
 - 新增 `load_whisper` 的裝置與精度測試、影片配音在 GPU 上的測試，以及即時字幕在無 GPU 時使用 CPU `int8` 的測試。
 - 新增 `tests/fake_ollama.py` 的 `FakeOllama`，以 `Settings(ollama_opener=...)` 注入，不必再 patch 模組全域變數。影片配音與即時字幕各用它測三種情況：400 的 think 錯誤會關掉 `think` 重試、500 的重複輸出錯誤會重試、`done_reason` 為 `length` 的回答視為截斷。另有 `translation_payload` 兩種模式差異的測試，以及預設使用 `urllib.request.urlopen` 的測試。既有測試沒有修改。
+- 即時字幕的測試改用 `FakeOllama`，不再 patch `live_bar.ollama_request`。`FakeOllama` 新增可選參數 `ps_models`，用來設定 `/api/ps` 的回應。測試名稱與斷言都沒有改變（#1 決定 5，尚未完成 #1：`tests/test_dubbing.py` 留待下一次）。
