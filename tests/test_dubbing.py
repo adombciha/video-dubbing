@@ -821,3 +821,73 @@ def test_real_corrupt_and_audio_free_videos_are_rejected(tmp_path):
                    "-an", "-c:v", "libx264", str(silent)])
     with pytest.raises(d.DubbingError, match="聲音軌"):
         d.probe_video(silent, settings)
+
+
+# --- fake HTTP adapter (issue #1, part 4) ---
+from fake_ollama import FakeOllama  # noqa: E402
+
+GOOD_ROWS = [{"id": 1, "text": "One"}, {"id": 2, "text": "Two"}]
+
+
+def http_segments():
+    return [d.Segment(1, 0, 1, "一"), d.Segment(2, 1, 2, "二")]
+
+
+def test_translation_payload_modes_differ_only_in_mode_parameters():
+    settings, schema = d.Settings(), {"type": "object"}
+    file_mode = d.translation_payload(settings, "sys", "user", keep_alive=0, schema=schema)
+    live_mode = d.translation_payload(settings, "sys", "user", keep_alive="3m", schema=schema,
+                                      num_ctx=2048, num_predict=256)
+    assert file_mode["keep_alive"] == 0 and live_mode["keep_alive"] == "3m"
+    assert live_mode["options"] == {"temperature": 0, "num_ctx": 2048, "num_predict": 256}
+    assert file_mode["options"] == {"temperature": 0}
+    assert {**live_mode, "keep_alive": 0, "options": {"temperature": 0}} == file_mode
+    assert file_mode["think"] is False
+    assert "think" not in d.translation_payload(settings, "sys", "user", keep_alive=0, disable_thinking=False)
+    before = dict(d.REPEAT_RETRY_OPTIONS)
+    retry = d.translation_payload(settings, "sys", "user", keep_alive=0, extra_options=d.REPEAT_RETRY_OPTIONS)
+    assert retry["options"] == {"temperature": 0.2, "repeat_penalty": 1.1}
+    assert d.REPEAT_RETRY_OPTIONS == before
+    assert "format" not in retry
+
+
+def test_file_mode_think_400_over_http_disables_think_and_applies():
+    fake = FakeOllama((400, "model does not support thinking"),
+                      {"message": {"content": json.dumps({"segments": GOOD_ROWS})}})
+    segments = http_segments()
+    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    assert len(fake.chat_payloads) == 2
+    assert "think" not in fake.chat_payloads[1]
+    assert [s.target for s in segments] == ["One", "Two"]
+
+
+def test_file_mode_repeat_500_over_http_retries_with_repeat_options():
+    fake = FakeOllama((500, "prediction aborted, token repeat limit reached"),
+                      {"message": {"content": json.dumps({"segments": GOOD_ROWS})}})
+    segments = http_segments()
+    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    assert fake.chat_payloads[1]["options"] == {"temperature": 0.2, "repeat_penalty": 1.1}
+    assert [s.target for s in segments] == ["One", "Two"]
+
+
+def test_file_mode_truncated_over_http_retries_and_never_applies_cut_answer():
+    cut = {"message": {"content": json.dumps({"segments": [{"id": 1, "text": "cut"}, {"id": 2, "text": "off"}]})},
+           "done_reason": "length"}
+    good = {"message": {"content": json.dumps({"segments": GOOD_ROWS})}, "done_reason": "stop"}
+    fake = FakeOllama(cut, good)
+    segments = http_segments()
+    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    assert [s.target for s in segments] == ["One", "Two"]
+    assert "answer truncated" in fake.chat_payloads[1]["messages"][0]["content"]
+
+    segments = http_segments()
+    with pytest.raises(d.DubbingError, match="answer truncated"):
+        d.translate_segments(segments, "en", d.Settings(ollama_opener=FakeOllama(cut, cut)))
+    assert [s.target for s in segments] == ["", ""]
+
+
+def test_default_settings_use_urllib_urlopen(monkeypatch):
+    seen = Mock(return_value=io.BytesIO(b"{}"))
+    monkeypatch.setattr(d.urllib.request, "urlopen", seen)
+    assert d.ollama_request(d.Settings(), "/api/tags") == {}
+    seen.assert_called_once()
