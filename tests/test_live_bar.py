@@ -507,6 +507,40 @@ def test_live_truncated_structured_answer_is_rejected(monkeypatch):
         engine.translate("example")
 
 
+def test_live_truncated_structured_answer_stops_without_retry(monkeypatch):
+    def response(settings, endpoint, payload=None, timeout=180):
+        if endpoint == "/api/ps":
+            return {"models": []}
+        return {"message": {"content": json.dumps({"text": "partial"})}, "done_reason": "length"}
+
+    request = Mock(side_effect=response)
+    monkeypatch.setattr(live, "ollama_request", request)
+    engine = live.LiveEngine(Settings(), "en", "ja")
+    with pytest.raises(DubbingError, match="格式錯誤"):
+        engine.translate("example")
+    assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat"]
+
+
+def test_live_truncated_plain_text_retry_raises_segment_error(monkeypatch):
+    def response(settings, endpoint, payload=None, timeout=180):
+        if endpoint == "/api/ps":
+            return {"models": []}
+        if "format" in payload:
+            raise DubbingError("prediction aborted, token repeat limit reached") from HTTPError(
+                settings.ollama_url, 500, "Internal Server Error", {}, None,
+            )
+        return {"message": {"content": "partial"}, "done_reason": "length"}
+
+    request = Mock(side_effect=response)
+    monkeypatch.setattr(live, "ollama_request", request)
+    engine = live.LiveEngine(Settings(), "en", "zh")
+    with pytest.raises(live.SegmentTranslationError) as exc_info:
+        engine.translate("Hello")
+    assert isinstance(exc_info.value.__cause__, DubbingError)
+    assert "格式錯誤" in str(exc_info.value.__cause__)
+    assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat", "/api/chat"]
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js required for audio frontend checks")
 def test_audio_frontend_self_checks():
     result = subprocess.run(["node", "--test", str(Path(__file__).with_name("live_bar.test.mjs"))],

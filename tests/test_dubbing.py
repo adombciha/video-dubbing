@@ -159,6 +159,113 @@ def test_truncated_translation_twice_raises_without_applying(monkeypatch, job):
     assert [s.target for s in job.segments] == before
 
 
+@pytest.mark.parametrize("response", [
+    "length",
+    123,
+    {"done_reason": None},
+    {"done_reason": ""},
+    {"done_reason": "LENGTH"},
+    {"done_reason": True},
+])
+def test_answer_truncated_handles_non_dict_and_non_length_values(response):
+    assert d.answer_truncated(response) is False
+
+
+def test_truncated_answer_prioritizes_truncation_over_malformed_or_missing_content(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        if len(calls) == 1:
+            return {"done_reason": "length"}
+        return {"message": {"content": '{"segments": ['}, "done_reason": "length"}
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert len(calls) == 2
+    assert "answer truncated" in calls[1]["messages"][0]["content"]
+    assert [s.target for s in job.segments] == before
+
+
+def test_think_fallback_then_truncated_answer_raises_after_two_calls(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        if len(calls) == 1:
+            raise ollama_error("HTTP 400: model does not support thinking", 400)
+        return {**translation_response([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}]),
+                "done_reason": "length"}
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert len(calls) == 2
+    assert calls[0]["think"] is False and "think" not in calls[1]
+    assert [s.target for s in job.segments] == before
+
+
+def test_repeat_limit_then_truncated_answer_raises_after_two_calls(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        if len(calls) == 1:
+            raise ollama_error("HTTP 500: prediction aborted, token repeat limit reached", 500)
+        return {**translation_response([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}]),
+                "done_reason": "length"}
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert len(calls) == 2
+    assert calls[1]["options"] == {"temperature": 0.2, "repeat_penalty": 1.1}
+    assert [s.target for s in job.segments] == before
+
+
+def test_truncated_answer_then_repeat_limit_raises_after_two_calls(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        if len(calls) == 1:
+            return {**translation_response([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}]),
+                    "done_reason": "length"}
+        raise ollama_error("HTTP 500: prediction aborted, token repeat limit reached", 500)
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError, match="token repeat limit reached"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert len(calls) == 2
+    assert "answer truncated" in calls[1]["messages"][0]["content"]
+    assert [s.target for s in job.segments] == before
+
+
+def test_truncated_retry_does_not_leak_prompt_to_next_batch(monkeypatch):
+    segments = [d.Segment(n, n, n + 0.5, str(n)) for n in range(1, 15)]
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        rows = json.loads(payload["messages"][1]["content"])
+        response = translation_response([{"id": r["id"], "text": "t" + r["text"]} for r in rows])
+        if len(calls) == 1:
+            return {**response, "done_reason": "length"}
+        return {**response, "done_reason": "stop"}
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    d.translate_segments(segments, "en", d.Settings())
+    assert len(calls) == 3
+    assert "answer truncated" in calls[1]["messages"][0]["content"]
+    assert "answer truncated" not in calls[2]["messages"][0]["content"]
+    assert [s.target for s in segments] == [f"t{n}" for n in range(1, 15)]
+
+
 def test_invalid_translation_stops_after_two_calls(monkeypatch, job):
     request = Mock(return_value=translation_response([]))
     monkeypatch.setattr(d, "ollama_request", request)
