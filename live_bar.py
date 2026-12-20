@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import time
-import urllib.error
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +17,8 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from dubbing import DubbingError, Settings, load_whisper, ollama_request
+from dubbing import (MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings, classify_ollama_error,
+                     load_whisper, ollama_request)
 
 ASSETS = Path(__file__).resolve().parent / "live"
 PROTOCOL = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
@@ -114,7 +114,7 @@ class LiveEngine:
         )
         payload = {
             "model": self.settings.ollama_model, "stream": False, "keep_alive": "3m",
-            "format": {"type": "object", "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 4000}},
+            "format": {"type": "object", "properties": {"text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_CHARS}},
                        "required": ["text"], "additionalProperties": False},
             "options": {"temperature": 0, "num_ctx": self.ollama_context, "num_predict": 256},
             "messages": [{"role": "system", "content": instruction + " Return only JSON with a text field."},
@@ -123,14 +123,12 @@ class LiveEngine:
         try:
             return self._translation_text(self._chat(payload), structured=True)
         except DubbingError as exc:
-            cause = exc.__cause__
-            if not (isinstance(cause, urllib.error.HTTPError) and cause.code == 500
-                    and "token repeat limit reached" in str(exc).lower()):
+            if classify_ollama_error(exc) != "repeat_limit":
                 raise
             LOGGER.warning("Ollama stopped repetitive output for %s; retrying as plain text", self.settings.ollama_model)
 
         payload.pop("format")
-        payload["options"].update(temperature=0.2, repeat_penalty=1.1)
+        payload["options"].update(REPEAT_RETRY_OPTIONS)
         payload["messages"][0]["content"] = instruction + " Return only the translated text."
         try:
             response = self._chat(payload, timeout=12)
@@ -144,7 +142,7 @@ class LiveEngine:
         try:
             return ollama_request(self.settings, "/api/chat", payload, timeout=timeout)
         except DubbingError as exc:
-            if self.no_thinking and isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code == 400 and "think" in str(exc).lower():
+            if self.no_thinking and classify_ollama_error(exc) == "think_unsupported":
                 self.no_thinking = False
                 payload.pop("think")
                 return ollama_request(self.settings, "/api/chat", payload, timeout=timeout)
@@ -155,7 +153,7 @@ class LiveEngine:
         try:
             content = response["message"]["content"]
             text = json.loads(content)["text"] if structured else content
-            if not isinstance(text, str) or not text.strip() or len(text) > 4000 or response.get("done_reason") == "length":
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS or response.get("done_reason") == "length":
                 raise ValueError("translation text")
             return text.strip()
         except (ValueError, KeyError, TypeError) as exc:

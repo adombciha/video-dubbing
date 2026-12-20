@@ -147,6 +147,148 @@ def test_unsupported_thinking_falls_back_without_disabling_validation(monkeypatc
     assert [s.target for s in job.segments] == ["First", "Second"]
 
 
+def ollama_error(message, code, *, with_cause=True):
+    error = d.DubbingError(message)
+    if with_cause:
+        error.__cause__ = d.urllib.error.HTTPError("http://localhost:11434/api/chat", code, "err", None, None)
+    return error
+
+
+def test_classify_ollama_error_detects_think_and_repeat():
+    assert d.classify_ollama_error(ollama_error("HTTP 400: model does not support thinking", 400)) == "think_unsupported"
+    assert d.classify_ollama_error(ollama_error("HTTP 500: prediction aborted, Token Repeat Limit Reached", 500)) == "repeat_limit"
+    assert d.classify_ollama_error(ollama_error("HTTP 500: think failed", 500)) is None
+    assert d.classify_ollama_error(ollama_error("HTTP 400: repeat limit", 400)) is None
+    assert d.classify_ollama_error(ollama_error("model does not support thinking", 400, with_cause=False)) is None
+    assert d.classify_ollama_error(ollama_error("token repeat limit reached", 500, with_cause=False)) is None
+    assert d.classify_ollama_error(ollama_error("HTTP 404: think not found", 404)) is None
+
+
+def test_repeat_limit_retries_batch_once_with_repeat_penalty(monkeypatch, job):
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        if len(calls) == 1:
+            raise ollama_error("HTTP 500: prediction aborted, token repeat limit reached", 500)
+        return translation_response([{"id": 1, "text": "First"}, {"id": 2, "text": "Second"}])
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    d.translate_segments(job.segments, "en", d.Settings())
+    assert len(calls) == 2
+    assert [s.target for s in job.segments] == ["First", "Second"]
+    assert calls[0]["options"] == {"temperature": 0}
+    assert calls[1]["options"]["repeat_penalty"] == 1.1
+    assert calls[1]["options"]["temperature"] == 0.2
+
+
+def test_repeat_limit_twice_raises_without_applying(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    request = Mock(side_effect=ollama_error("HTTP 500: token repeat limit reached", 500))
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert request.call_count == 2
+    assert [s.target for s in job.segments] == before
+
+
+@pytest.mark.parametrize(("raised", "expected"), [
+    (lambda: d.urllib.error.HTTPError("http://localhost:11434/api/chat", 400, "Bad Request", {}, io.BytesIO(b'{"error":"MODEL DOES NOT SUPPORT THINKING"}')), "think_unsupported"),
+    (lambda: d.urllib.error.HTTPError("http://localhost:11434/api/chat", 500, "Server Error", {}, io.BytesIO(b'{"error":"prediction aborted, token repeat limit reached"}')), "repeat_limit"),
+    (lambda: d.urllib.error.HTTPError("http://localhost:11434/api/chat", 500, "Server Error", {}, io.BytesIO(b'{"error":"repeat limit"}')), None),
+    (lambda: d.urllib.error.URLError("token repeat limit reached"), None),
+])
+def test_classify_ollama_error_with_real_ollama_request_errors(monkeypatch, raised, expected):
+    def urlopen(*args, **kwargs):
+        raise raised()
+
+    monkeypatch.setattr(d.urllib.request, "urlopen", urlopen)
+    with pytest.raises(d.DubbingError) as exc_info:
+        d.ollama_request(d.Settings(), "/api/chat", {"model": "test"})
+    assert d.classify_ollama_error(exc_info.value) == expected
+
+
+def test_think_fallback_then_repeat_limit_raises_after_two_calls(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        if len(calls) == 1:
+            raise ollama_error("HTTP 400: model does not support thinking", 400)
+        raise ollama_error("HTTP 500: prediction aborted, token repeat limit reached", 500)
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError, match="token repeat limit reached"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert len(calls) == 2
+    assert calls[0]["think"] is False and "think" not in calls[1]
+    assert calls[1]["options"] == {"temperature": 0}
+    assert [s.target for s in job.segments] == before
+
+
+def test_unrelated_ollama_error_does_not_retry_translation(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    request = Mock(side_effect=ollama_error("HTTP 500: model runner stopped", 500))
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError, match="model runner stopped"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert request.call_count == 1
+    assert [s.target for s in job.segments] == before
+
+
+def test_repeat_limit_retry_does_not_leak_to_next_batch_or_mutate_shared_options(monkeypatch):
+    segments = [d.Segment(n, n, n + 0.5, str(n)) for n in range(1, 15)]
+    original_retry_options = dict(d.REPEAT_RETRY_OPTIONS)
+    calls = []
+
+    def request(settings, endpoint, payload):
+        calls.append(copy.deepcopy(payload))
+        if len(calls) == 1:
+            raise ollama_error("HTTP 500: prediction aborted, token repeat limit reached", 500)
+        rows = json.loads(payload["messages"][1]["content"])
+        return translation_response([{"id": r["id"], "text": "t" + r["text"]} for r in rows])
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    d.translate_segments(segments, "en", d.Settings())
+    assert len(calls) == 3
+    assert calls[1]["think"] is False
+    assert calls[1]["format"] == calls[0]["format"]
+    assert calls[1]["options"] == {"temperature": 0.2, "repeat_penalty": 1.1}
+    assert calls[2]["options"] == {"temperature": 0}
+    assert d.REPEAT_RETRY_OPTIONS == original_retry_options
+    assert segments[-1].target == "t14"
+
+
+def test_max_text_chars_boundary_in_translation_and_edits(monkeypatch, job):
+    assert d.MAX_TEXT_CHARS == 4000
+    at_limit = "a" * d.MAX_TEXT_CHARS
+    over_limit = "a" * (d.MAX_TEXT_CHARS + 1)
+
+    request = Mock(return_value=translation_response([{"id": 1, "text": at_limit}, {"id": 2, "text": "ok"}]))
+    monkeypatch.setattr(d, "ollama_request", request)
+    d.translate_segments(job.segments, "en", d.Settings())
+    schema_text = request.call_args.args[2]["format"]["properties"]["segments"]["items"]["properties"]["text"]
+    assert schema_text["maxLength"] == d.MAX_TEXT_CHARS
+    assert job.segments[0].target == at_limit
+
+    monkeypatch.setattr(d, "ollama_request", Mock(return_value=translation_response([{"id": 1, "text": over_limit}, {"id": 2, "text": "ok"}])))
+    with pytest.raises(d.DubbingError, match="excessive text"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert job.segments[0].target == at_limit
+
+    d.apply_edits(job, [["1", "", at_limit, at_limit], ["2", "", "第二句", "second"]])
+    assert job.segments[0].source == at_limit and job.segments[0].target == at_limit
+
+    for bad_rows in (
+        [["1", "", over_limit, "ok"], ["2", "", "第二句", "second"]],
+        [["1", "", "ok", over_limit], ["2", "", "第二句", "second"]],
+    ):
+        with pytest.raises(d.DubbingError, match=f"原文及譯文各限 {d.MAX_TEXT_CHARS} 字"):
+            d.apply_edits(job, bad_rows)
+        assert job.segments[0].source == at_limit and job.segments[0].target == at_limit
+
+
 def test_translation_batches_keep_global_ids(monkeypatch):
     segments = [d.Segment(n, n, n + 0.5, str(n)) for n in range(1, 15)]
     calls = []

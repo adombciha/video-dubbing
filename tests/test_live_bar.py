@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import live_bar as live
-from dubbing import DubbingError, Settings
+from dubbing import MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings
 
 
 @pytest.fixture
@@ -406,6 +406,85 @@ def test_unrelated_500_reports_the_original_failure(monkeypatch):
     with pytest.raises(DubbingError, match="model runner stopped"):
         engine.translate("Hello")
     assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat"]
+
+
+def test_live_think_unsupported_falls_back_and_remembers_for_next_call(monkeypatch):
+    chat_payloads = []
+
+    def response(settings, endpoint, payload=None, timeout=180):
+        if endpoint == "/api/ps":
+            return {"models": []}
+        chat_payloads.append(deepcopy(payload))
+        if len(chat_payloads) == 1:
+            raise DubbingError("HTTP 400: model does not support thinking") from HTTPError(
+                settings.ollama_url, 400, "Bad Request", {}, None,
+            )
+        return {"message": {"content": '{"text":"你好"}'}, "done_reason": "stop"}
+
+    monkeypatch.setattr(live, "ollama_request", response)
+    engine = live.LiveEngine(Settings(), "en", "zh")
+    assert engine.translate("Hello") == "你好"
+    assert engine.translate("World") == "你好"
+    assert len(chat_payloads) == 3
+    assert chat_payloads[0]["think"] is False
+    assert "think" not in chat_payloads[1]
+    assert "think" not in chat_payloads[2]
+    assert engine.no_thinking is False
+
+
+def test_live_unrelated_400_does_not_disable_thinking_or_retry(monkeypatch):
+    def response(settings, endpoint, payload=None, timeout=180):
+        if endpoint == "/api/ps":
+            return {"models": []}
+        raise DubbingError("HTTP 400: invalid model parameter") from HTTPError(
+            settings.ollama_url, 400, "Bad Request", {}, None,
+        )
+
+    request = Mock(side_effect=response)
+    monkeypatch.setattr(live, "ollama_request", request)
+    engine = live.LiveEngine(Settings(), "en", "zh")
+    with pytest.raises(DubbingError, match="invalid model parameter"):
+        engine.translate("Hello")
+    assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat"]
+    assert engine.no_thinking is True
+
+
+def test_live_max_text_chars_boundary_and_repeat_options_preserved(monkeypatch):
+    at_limit = "x" * MAX_TEXT_CHARS
+    over_limit = "x" * (MAX_TEXT_CHARS + 1)
+    original_retry_options = dict(REPEAT_RETRY_OPTIONS)
+    chat_payloads = []
+
+    def response(settings, endpoint, payload=None, timeout=180):
+        if endpoint == "/api/ps":
+            return {"models": []}
+        chat_payloads.append(deepcopy(payload))
+        if len(chat_payloads) == 1:
+            return {"message": {"content": json.dumps({"text": at_limit})}, "done_reason": "stop"}
+        if len(chat_payloads) == 2:
+            return {"message": {"content": json.dumps({"text": over_limit})}, "done_reason": "stop"}
+        if len(chat_payloads) == 3:
+            raise DubbingError("prediction aborted, token repeat limit reached") from HTTPError(
+                settings.ollama_url, 500, "Internal Server Error", {}, None,
+            )
+        return {"message": {"content": at_limit}, "done_reason": "stop"}
+
+    monkeypatch.setattr(live, "ollama_request", response)
+    engine = live.LiveEngine(Settings(), "en", "zh")
+
+    assert engine.translate("ok") == at_limit
+    assert chat_payloads[0]["format"]["properties"]["text"]["maxLength"] == MAX_TEXT_CHARS
+
+    with pytest.raises(DubbingError, match="格式錯誤"):
+        engine.translate("too long")
+
+    assert engine.translate("repeat") == at_limit
+    retry_options = chat_payloads[3]["options"]
+    assert retry_options["temperature"] == REPEAT_RETRY_OPTIONS["temperature"]
+    assert retry_options["repeat_penalty"] == REPEAT_RETRY_OPTIONS["repeat_penalty"]
+    assert retry_options["num_ctx"] == chat_payloads[2]["options"]["num_ctx"]
+    assert retry_options["num_predict"] == chat_payloads[2]["options"]["num_predict"]
+    assert REPEAT_RETRY_OPTIONS == original_retry_options
 
 
 @pytest.mark.parametrize("target", live.LANGUAGES)
