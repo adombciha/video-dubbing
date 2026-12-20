@@ -29,7 +29,7 @@ MIN_PCM_BYTES = PROTOCOL["chunk"]["server_min_bytes"]
 LOGGER = logging.getLogger(__name__)
 
 
-class SegmentTranslationError(DubbingError):
+class ChunkTranslationError(DubbingError):
     pass
 
 
@@ -92,7 +92,7 @@ class LiveEngine:
         translation_failed = False
         try:
             text = self.translate(source) if source else ""
-        except SegmentTranslationError as exc:
+        except ChunkTranslationError as exc:
             LOGGER.warning("Live translation retry failed for %s: %s", self.settings.ollama_model, exc.__cause__)
             text, translation_failed = "", True
         finished = time.perf_counter()
@@ -134,7 +134,7 @@ class LiveEngine:
             response = self._chat(payload, timeout=12)
             return self._translation_text(response, structured=False)
         except DubbingError as exc:
-            raise SegmentTranslationError("本段翻譯失敗，顯示原文。") from exc
+            raise ChunkTranslationError("本段翻譯失敗，顯示原文。") from exc
 
     def _chat(self, payload, timeout=45):
         if self.no_thinking:

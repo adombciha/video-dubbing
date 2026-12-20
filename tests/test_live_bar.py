@@ -534,11 +534,17 @@ def test_live_truncated_plain_text_retry_raises_segment_error(monkeypatch):
     request = Mock(side_effect=response)
     monkeypatch.setattr(live, "ollama_request", request)
     engine = live.LiveEngine(Settings(), "en", "zh")
-    with pytest.raises(live.SegmentTranslationError) as exc_info:
+    with pytest.raises(live.ChunkTranslationError) as exc_info:
         engine.translate("Hello")
     assert isinstance(exc_info.value.__cause__, DubbingError)
     assert "格式錯誤" in str(exc_info.value.__cause__)
     assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat", "/api/chat"]
+
+
+def test_live_translation_error_uses_chunk_name():
+    assert hasattr(live, "ChunkTranslationError")
+    assert issubclass(live.ChunkTranslationError, DubbingError)
+    assert not hasattr(live, "SegmentTranslationError")
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js required for audio frontend checks")
