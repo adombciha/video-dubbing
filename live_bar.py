@@ -17,8 +17,8 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from dubbing import (MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings, classify_ollama_error,
-                     load_whisper, ollama_request)
+from dubbing import (MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings, answer_truncated,
+                     classify_ollama_error, load_whisper, ollama_request)
 
 ASSETS = Path(__file__).resolve().parent / "live"
 PROTOCOL = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
@@ -153,7 +153,7 @@ class LiveEngine:
         try:
             content = response["message"]["content"]
             text = json.loads(content)["text"] if structured else content
-            if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS or response.get("done_reason") == "length":
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS or answer_truncated(response):
                 raise ValueError("translation text")
             return text.strip()
         except (ValueError, KeyError, TypeError) as exc:

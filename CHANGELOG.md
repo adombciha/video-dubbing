@@ -16,9 +16,11 @@
 - 新增常數 `live_bar.PROTOCOL` 與 `live_bar.MIN_PCM_BYTES`，前端另匯出 `PROTOCOL`。
 - 影片配音與即時字幕改由 `dubbing.load_whisper()` 載入 faster-whisper，裝置選擇、模型目錄 `models/whisper` 與 `local_files_only` 只在這一處設定（#4）。運算精度由呼叫端指定：影片配音在 GPU 用 `float16`，即時字幕在 GPU 用 `int8_float16`，CPU 一律 `int8`。行為與先前相同。
 - 新增常數 `dubbing.WHISPER_DIR`，取代程式中重複的 `ROOT / "models/whisper"`。
+- 回答是否被截斷（`done_reason` 為 `length`）只在 `dubbing.answer_truncated()` 一處判斷，即時字幕改用它，行為不變。影片配音現在把截斷的回答視為無效：即使 JSON 能解析也不套用，改用該批唯一的一次額外呼叫重試，重試仍被截斷就丟出 `DubbingError`（訊息含 `answer truncated`），不套用任何譯文（#1 決定 4，尚未完成 #1）。
 
 ### Tests
 
+- 新增 `answer_truncated` 的判斷測試、影片配音遇到截斷回答時重試一次的測試（含 JSON 可解析的情況）、連續兩次截斷時丟出 `DubbingError` 且不套用譯文的測試，以及即時字幕拒絕截斷結構化回答的測試。
 - 新增 `classify_ollama_error` 的判斷測試，以及影片配音翻譯遇到重複輸出錯誤時的測試：重試一次並帶入 `repeat_penalty`、第一次的 options 不被改動、連續兩次失敗時丟出 `DubbingError` 且不套用任何譯文。即時字幕沿用原有測試。
 - 新增 `tests/test_cosyvoice_protocol.py`：以假的 torch 與假模型執行真正的 `cosyvoice_worker.py --serve`，檢查輸出檔名、取樣率、計時筆數、失敗回報，以及前綴只有一處定義。既有測試只改了對協定常數與 `reply` 的參照。
 - 兩邊的測試都改用 `protocol.json` 的範例訊息產生假資料，並檢查伺服器實際送出的訊息欄位、`/static/protocol.json` 的 `application/json` 回應，以及 `decode_audio` 的最小長度邊界。

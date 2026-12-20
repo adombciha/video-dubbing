@@ -94,7 +94,7 @@ ollama list
 
 `gemma4:e2b` 與 `gemma4:latest` 是不同 tag。若 Windows IP 改變，可透過 `OLLAMA_URL` 覆寫連線位址。
 
-翻譯請求優先關閉 thinking，降低短句翻譯的等待時間；模型不支援時會退回預設模式。每批都檢查段落數、編號、順序與非空譯文，格式錯誤會要求修正；每批最多額外呼叫一次；若 Ollama 因重複輸出而中止（`token repeat limit reached`），也會用這一次額外呼叫加上重複懲罰（repeat penalty）重試。失敗仍會停止，不套用不完整結果。
+翻譯請求優先關閉 thinking，降低短句翻譯的等待時間；模型不支援時會退回預設模式。每批都檢查段落數、編號、順序與非空譯文，格式錯誤會要求修正；若 Ollama 的回答被截斷（`done_reason` 為 `length`），同樣視為格式錯誤；每批最多額外呼叫一次，截斷時也用這一次重試；若 Ollama 因重複輸出而中止（`token repeat limit reached`），也會用這一次額外呼叫加上重複懲罰（repeat penalty）重試。失敗仍會停止，不套用不完整結果。
 
 ## 4. 啟動與操作
 
