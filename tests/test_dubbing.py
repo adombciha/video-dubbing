@@ -891,3 +891,86 @@ def test_default_settings_use_urllib_urlopen(monkeypatch):
     monkeypatch.setattr(d.urllib.request, "urlopen", seen)
     assert d.ollama_request(d.Settings(), "/api/tags") == {}
     seen.assert_called_once()
+
+
+def test_settings_opener_ignored_by_eq_hash_repr_and_kept_by_replace():
+    class UnhashableOpener:
+        __hash__ = None
+
+        def __call__(self, request, timeout=None):
+            return io.BytesIO(b"{}")
+
+    opener_a = FakeOllama()
+    opener_b = UnhashableOpener()
+    base = d.Settings()
+    with_a = d.Settings(ollama_opener=opener_a)
+    with_b = d.Settings(ollama_opener=opener_b)
+    assert with_a == base == with_b
+    assert hash(with_a) == hash(base) == hash(with_b)
+    assert "ollama_opener" not in repr(with_a)
+    updated = replace(with_a, ollama_model="custom:1b")
+    assert updated.ollama_opener is opener_a
+    assert updated.ollama_model == "custom:1b"
+    assert d.Settings.from_env().ollama_opener is None
+
+
+def test_translation_payload_returns_fresh_dicts_and_preserves_mode_options():
+    settings = d.Settings(ollama_model="custom:7b")
+    first = d.translation_payload(
+        settings, "sys", "user", keep_alive="3m", num_ctx=4096, num_predict=128,
+        extra_options=d.REPEAT_RETRY_OPTIONS,
+    )
+    assert first["model"] == "custom:7b"
+    assert first["stream"] is False
+    assert first["options"] == {"temperature": 0.2, "num_ctx": 4096, "num_predict": 128, "repeat_penalty": 1.1}
+
+    first["options"]["temperature"] = 99
+    first["messages"].append({"role": "assistant", "content": "mutated"})
+    second = d.translation_payload(settings, "sys", "user", keep_alive=0, num_ctx=0, num_predict=0)
+    assert second["options"] == {"temperature": 0, "num_ctx": 0, "num_predict": 0}
+    assert len(second["messages"]) == 2
+
+    with pytest.raises(TypeError):
+        d.translation_payload(settings, "sys", "user", 0)
+
+
+def test_ollama_request_validates_url_before_opener_and_wraps_opener_errors():
+    fake = FakeOllama({"models": []})
+    with pytest.raises(d.DubbingError, match="HTTP"):
+        d.ollama_request(d.Settings(ollama_url="ftp://localhost:11434", ollama_opener=fake), "/api/tags")
+    assert fake.calls == []
+
+    def fail(request, timeout=None):
+        raise d.urllib.error.URLError("connection reset")
+
+    with pytest.raises(d.DubbingError, match="connection reset"):
+        d.ollama_request(d.Settings(ollama_opener=fail), "/api/tags")
+
+
+def test_fake_ollama_handles_ps_filters_chat_payloads_and_rejects_extra_calls():
+    fake = FakeOllama({"models": [{"name": "m"}]})
+    settings = d.Settings(ollama_opener=fake)
+    assert d.ollama_request(settings, "/api/ps", timeout=5) == {"models": []}
+    assert d.ollama_request(settings, "/api/tags", timeout=7) == {"models": [{"name": "m"}]}
+    assert fake.calls == [("/api/ps", None, 5), ("/api/tags", None, 7)]
+    assert fake.chat_payloads == []
+    with pytest.raises(AssertionError, match="unexpected Ollama call"):
+        d.ollama_request(settings, "/api/chat", {"model": "m"})
+
+
+def test_file_mode_think_400_resets_for_next_batch_over_http():
+    segments = [d.Segment(n, n, n + 0.5, str(n)) for n in range(1, 14)]
+    batch1 = [{"id": n, "text": f"t{n}"} for n in range(1, 13)]
+    batch2 = [{"id": 13, "text": "t13"}]
+    fake = FakeOllama(
+        (400, "model does not support thinking"),
+        {"message": {"content": json.dumps({"segments": batch1})}},
+        {"message": {"content": json.dumps({"segments": batch2})}},
+    )
+    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    payloads = fake.chat_payloads
+    assert len(payloads) == 3
+    assert payloads[0]["think"] is False
+    assert "think" not in payloads[1]
+    assert payloads[2]["think"] is False
+    assert [s.target for s in segments] == [f"t{n}" for n in range(1, 14)]

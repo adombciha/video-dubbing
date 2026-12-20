@@ -638,3 +638,63 @@ def test_live_truncated_over_http_is_rejected_without_retry():
     with pytest.raises(DubbingError, match="格式錯誤"):
         engine.translate("Hello")
     assert len(fake.chat_payloads) == 1
+
+
+def test_live_think_400_then_repeat_500_over_http_keeps_think_off_on_plain_retry():
+    fake = FakeOllama(
+        (400, "model does not support thinking"),
+        (500, "prediction aborted, token repeat limit reached"),
+        {"message": {"content": "你好"}, "done_reason": "stop"},
+    )
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
+    assert engine.translate("Hello") == "你好"
+    assert engine.no_thinking is False
+    payloads = fake.chat_payloads
+    assert len(payloads) == 3
+    assert payloads[0]["think"] is False and "format" in payloads[0]
+    assert "think" not in payloads[1] and "format" in payloads[1]
+    assert "think" not in payloads[2] and "format" not in payloads[2]
+    assert payloads[2]["options"] == {
+        "temperature": 0.2, "num_ctx": 2048, "num_predict": 256, "repeat_penalty": 1.1,
+    }
+    chat_timeouts = [timeout for path, _, timeout in fake.calls if path == "/api/chat"]
+    assert chat_timeouts == [45, 45, 12]
+
+
+def test_live_repeat_500_then_truncated_plain_retry_over_http_raises_chunk_error():
+    fake = FakeOllama(
+        (500, "prediction aborted, token repeat limit reached"),
+        {"message": {"content": "你"}, "done_reason": "length"},
+    )
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
+    with pytest.raises(live.ChunkTranslationError) as exc_info:
+        engine.translate("Hello")
+    assert isinstance(exc_info.value.__cause__, DubbingError)
+    assert "格式錯誤" in str(exc_info.value.__cause__)
+    assert len(fake.chat_payloads) == 2
+
+
+def test_live_repeat_500_then_think_400_on_plain_retry_over_http_recovers():
+    fake = FakeOllama(
+        (500, "prediction aborted, token repeat limit reached"),
+        (400, "model does not support thinking"),
+        {"message": {"content": "你好"}, "done_reason": "stop"},
+    )
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
+    assert engine.translate("Hello") == "你好"
+    assert engine.no_thinking is False
+    payloads = fake.chat_payloads
+    assert len(payloads) == 3
+    assert payloads[1]["think"] is False and "format" not in payloads[1]
+    assert "think" not in payloads[2] and "format" not in payloads[2]
+    chat_timeouts = [timeout for path, _, timeout in fake.calls if path == "/api/chat"]
+    assert chat_timeouts == [45, 12, 12]
+
+
+def test_live_close_releases_ollama_through_injected_opener():
+    fake = FakeOllama({"done": True})
+    engine = live.LiveEngine(Settings(ollama_model="custom:7b", ollama_opener=fake), "en", "zh")
+    engine.ollama_loaded = True
+    engine.close()
+    assert engine.ollama_loaded is False
+    assert fake.calls == [("/api/generate", {"model": "custom:7b", "keep_alive": 0, "stream": False}, 10)]
