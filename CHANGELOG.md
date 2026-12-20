@@ -17,6 +17,7 @@
 - 影片配音與即時字幕改由 `dubbing.load_whisper()` 載入 faster-whisper，裝置選擇、模型目錄 `models/whisper` 與 `local_files_only` 只在這一處設定（#4）。運算精度由呼叫端指定：影片配音在 GPU 用 `float16`，即時字幕在 GPU 用 `int8_float16`，CPU 一律 `int8`。行為與先前相同。
 - 新增常數 `dubbing.WHISPER_DIR`，取代程式中重複的 `ROOT / "models/whisper"`。
 - 回答是否被截斷（`done_reason` 為 `length`）只在 `dubbing.answer_truncated()` 一處判斷，即時字幕改用它，行為不變。影片配音現在把截斷的回答視為無效：即使 JSON 能解析也不套用，改用該批唯一的一次額外呼叫重試，重試仍被截斷就丟出 `DubbingError`（訊息含 `answer truncated`），不套用任何譯文（#1 決定 4，尚未完成 #1）。
+- 新增詞彙表 `GLOSSARY.md`，定義 Segment、Chunk、File mode、Live mode。即時字幕的翻譯失敗例外 `live_bar.SegmentTranslationError` 改名為 `live_bar.ChunkTranslationError`，行為不變（#1 決定 6，尚未完成 #1）。
 
 ### Tests
 
