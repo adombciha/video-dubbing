@@ -4,12 +4,11 @@ import shutil
 import socket
 import subprocess
 import sys
-from copy import deepcopy
+import urllib.request
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.error import HTTPError
 
 import numpy as np
 import pytest
@@ -18,6 +17,14 @@ from starlette.websockets import WebSocketDisconnect
 
 import live_bar as live
 from dubbing import MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings
+from fake_ollama import FakeOllama
+
+
+@pytest.fixture(autouse=True)
+def no_real_ollama(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("test reached real urllib.request.urlopen; pass Settings(ollama_opener=FakeOllama(...))")
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
 
 
 @pytest.fixture
@@ -262,24 +269,24 @@ def test_engine_reuses_medium_gpu_and_keeps_japanese_translation(monkeypatch, ac
     factory = Mock(return_value=model)
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
     monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_cuda_device_count=lambda: 1))
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": [{"name": settings.ollama_model, "context_length": actual_context},
-                               {"name": "another-model", "context_length": 65536}]}
-        return {"message": {"content": json.dumps({"text": "你好"})}}
-
-    request = Mock(side_effect=response)
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(whisper_model="medium", asr_device="cuda"), "ja", "zh")
+    chat = {"message": {"content": json.dumps({"text": "你好"})}}
+    fake = FakeOllama(
+        {"done": True}, chat, chat, {"done": True},
+        ps_models=[
+            {"name": Settings().ollama_model, "context_length": actual_context},
+            {"name": "another-model", "context_length": 65536},
+        ],
+    )
+    engine = live.LiveEngine(Settings(whisper_model="medium", asr_device="cuda", ollama_opener=fake), "ja", "zh")
     engine.open()
     assert engine.process(np.ones(1600, dtype=np.float32))["text"] == "你好"
     engine.process(np.ones(1600, dtype=np.float32))
-    payload = request.call_args.args[2]
+    payload = fake.chat_payloads[-1]
     assert "繁體中文" in payload["messages"][0]["content"]
     assert payload["keep_alive"] == "3m" and payload["think"] is False
     expected_context = actual_context if type(actual_context) is int and actual_context > 0 else 2048
     assert payload["options"]["num_ctx"] == expected_context
-    preload = next(call.args[2] for call in request.call_args_list if call.args[1] == "/api/generate")
+    preload = next(body for path, body, _ in fake.calls if path == "/api/generate")
     assert preload["options"]["num_ctx"] == expected_context
     assert factory.call_count == 1 and factory.call_args.kwargs["compute_type"] == "int8_float16"
     assert all(call.kwargs["language"] == "ja" for call in model.transcribe.call_args_list)
@@ -289,37 +296,32 @@ def test_engine_reuses_medium_gpu_and_keeps_japanese_translation(monkeypatch, ac
         assert call.kwargs["without_timestamps"] is True
     engine.close()
     model.model.unload_model.assert_called_once()
-    assert request.call_args.args[2]["keep_alive"] == 0
+    assert fake.calls[-1][0] == "/api/generate"
+    assert fake.calls[-1][1]["keep_alive"] == 0
 
 
 def test_engine_uses_cpu_int8_without_gpu(monkeypatch):
     factory = Mock()
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=factory))
     monkeypatch.setitem(sys.modules, "ctranslate2", SimpleNamespace(get_cuda_device_count=lambda: 0))
-    request = Mock()
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(asr_device="auto"), "en", "en")
+    fake = FakeOllama()
+    engine = live.LiveEngine(Settings(asr_device="auto", ollama_opener=fake), "en", "en")
     engine.open()
-    request.assert_not_called()
+    assert fake.calls == []
     assert factory.call_args.kwargs["device"] == "cpu"
     assert factory.call_args.kwargs["compute_type"] == "int8"
     assert factory.call_args.kwargs["local_files_only"] is True
     assert factory.call_args.kwargs["download_root"].endswith("models/whisper")
 
 
-def test_translation_tracks_context_changes_from_other_clients(monkeypatch):
-    contexts = iter([32768, 4096])
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": [{"name": settings.ollama_model, "context_length": next(contexts)}]}
-        return {"message": {"content": '{"text":"你好"}'}}
-
-    request = Mock(side_effect=response)
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(), "en", "zh")
+def test_translation_tracks_context_changes_from_other_clients():
+    answer = {"message": {"content": '{"text":"你好"}'}}
+    fake = FakeOllama(answer, answer)
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     for context in (32768, 4096):
+        fake.ps_models = [{"name": Settings().ollama_model, "context_length": context}]
         assert engine.translate("Hello") == "你好"
-        assert request.call_args.args[2]["options"]["num_ctx"] == context
+        assert fake.chat_payloads[-1]["options"]["num_ctx"] == context
 
 
 def test_live_timings_include_lazy_asr_iteration_and_translation(monkeypatch):
@@ -358,23 +360,15 @@ def test_silence_reports_timings_without_requesting_translation(monkeypatch):
 
 
 @pytest.mark.parametrize("retry_fails", [False, True])
-def test_repeat_abort_retries_once_and_does_not_lose_the_next_segment(monkeypatch, retry_fails):
+def test_repeat_abort_retries_once_and_does_not_lose_the_next_segment(retry_fails):
     inputs = iter(["Hello", "Goodbye"])
-    requests = []
-
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": []}
-        requests.append((deepcopy(payload), timeout))
-        if len(requests) == 1 or (len(requests) == 2 and retry_fails):
-            raise DubbingError("prediction aborted, token repeat limit reached") from HTTPError(
-                settings.ollama_url, 500, "Internal Server Error", {}, None,
-            )
-        content = "你好" if len(requests) == 2 else '{"text":"再見"}'
-        return {"message": {"content": content}, "done_reason": "stop"}
-
-    monkeypatch.setattr(live, "ollama_request", response)
-    engine = live.LiveEngine(Settings(), "en", "zh")
+    repeat = (500, "prediction aborted, token repeat limit reached")
+    fake = FakeOllama(
+        repeat,
+        repeat if retry_fails else {"message": {"content": "你好"}, "done_reason": "stop"},
+        {"message": {"content": '{"text":"再見"}'}, "done_reason": "stop"},
+    )
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     engine.whisper = SimpleNamespace(transcribe=lambda *args, **kwargs: (
         [SimpleNamespace(text=next(inputs))], None,
     ))
@@ -384,47 +378,31 @@ def test_repeat_abort_retries_once_and_does_not_lose_the_next_segment(monkeypatc
     assert result["translation_failed"] is retry_fails
     assert result["text"] == ("" if retry_fails else "你好")
     assert engine.process(audio)["text"] == "再見"
-    first, retry, next_segment = requests
-    assert "format" in first[0] and "format" in next_segment[0]
-    assert "format" not in retry[0]
-    assert retry[0]["options"]["temperature"] > first[0]["options"]["temperature"]
-    assert retry[0]["messages"][1] == first[0]["messages"][1]
-    assert retry[1] < first[1]
+    first, retry, next_segment = fake.chat_payloads
+    chat_timeouts = [timeout for path, _, timeout in fake.calls if path == "/api/chat"]
+    t_first, t_retry, _ = chat_timeouts
+    assert "format" in first and "format" in next_segment
+    assert "format" not in retry
+    assert retry["options"]["temperature"] > first["options"]["temperature"]
+    assert retry["messages"][1] == first["messages"][1]
+    assert t_retry < t_first
 
 
-def test_unrelated_500_reports_the_original_failure(monkeypatch):
-    error = HTTPError("http://localhost:11434/api/chat", 500, "Internal Server Error", {}, None)
-
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": []}
-        raise DubbingError("model runner stopped") from error
-
-    request = Mock(side_effect=response)
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(), "en", "zh")
+def test_unrelated_500_reports_the_original_failure():
+    fake = FakeOllama((500, "model runner stopped"))
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     with pytest.raises(DubbingError, match="model runner stopped"):
         engine.translate("Hello")
-    assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat"]
+    assert [path for path, _, _ in fake.calls] == ["/api/ps", "/api/chat"]
 
 
-def test_live_think_unsupported_falls_back_and_remembers_for_next_call(monkeypatch):
-    chat_payloads = []
-
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": []}
-        chat_payloads.append(deepcopy(payload))
-        if len(chat_payloads) == 1:
-            raise DubbingError("HTTP 400: model does not support thinking") from HTTPError(
-                settings.ollama_url, 400, "Bad Request", {}, None,
-            )
-        return {"message": {"content": '{"text":"你好"}'}, "done_reason": "stop"}
-
-    monkeypatch.setattr(live, "ollama_request", response)
-    engine = live.LiveEngine(Settings(), "en", "zh")
+def test_live_think_unsupported_falls_back_and_remembers_for_next_call():
+    ok = {"message": {"content": '{"text":"你好"}'}, "done_reason": "stop"}
+    fake = FakeOllama((400, "model does not support thinking"), ok, ok)
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     assert engine.translate("Hello") == "你好"
     assert engine.translate("World") == "你好"
+    chat_payloads = fake.chat_payloads
     assert len(chat_payloads) == 3
     assert chat_payloads[0]["think"] is False
     assert "think" not in chat_payloads[1]
@@ -432,53 +410,35 @@ def test_live_think_unsupported_falls_back_and_remembers_for_next_call(monkeypat
     assert engine.no_thinking is False
 
 
-def test_live_unrelated_400_does_not_disable_thinking_or_retry(monkeypatch):
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": []}
-        raise DubbingError("HTTP 400: invalid model parameter") from HTTPError(
-            settings.ollama_url, 400, "Bad Request", {}, None,
-        )
-
-    request = Mock(side_effect=response)
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(), "en", "zh")
+def test_live_unrelated_400_does_not_disable_thinking_or_retry():
+    fake = FakeOllama((400, "invalid model parameter"))
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     with pytest.raises(DubbingError, match="invalid model parameter"):
         engine.translate("Hello")
-    assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat"]
+    assert [path for path, _, _ in fake.calls] == ["/api/ps", "/api/chat"]
     assert engine.no_thinking is True
 
 
-def test_live_max_text_chars_boundary_and_repeat_options_preserved(monkeypatch):
+def test_live_max_text_chars_boundary_and_repeat_options_preserved():
     at_limit = "x" * MAX_TEXT_CHARS
     over_limit = "x" * (MAX_TEXT_CHARS + 1)
     original_retry_options = dict(REPEAT_RETRY_OPTIONS)
-    chat_payloads = []
-
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": []}
-        chat_payloads.append(deepcopy(payload))
-        if len(chat_payloads) == 1:
-            return {"message": {"content": json.dumps({"text": at_limit})}, "done_reason": "stop"}
-        if len(chat_payloads) == 2:
-            return {"message": {"content": json.dumps({"text": over_limit})}, "done_reason": "stop"}
-        if len(chat_payloads) == 3:
-            raise DubbingError("prediction aborted, token repeat limit reached") from HTTPError(
-                settings.ollama_url, 500, "Internal Server Error", {}, None,
-            )
-        return {"message": {"content": at_limit}, "done_reason": "stop"}
-
-    monkeypatch.setattr(live, "ollama_request", response)
-    engine = live.LiveEngine(Settings(), "en", "zh")
+    fake = FakeOllama(
+        {"message": {"content": json.dumps({"text": at_limit})}, "done_reason": "stop"},
+        {"message": {"content": json.dumps({"text": over_limit})}, "done_reason": "stop"},
+        (500, "prediction aborted, token repeat limit reached"),
+        {"message": {"content": at_limit}, "done_reason": "stop"},
+    )
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
 
     assert engine.translate("ok") == at_limit
-    assert chat_payloads[0]["format"]["properties"]["text"]["maxLength"] == MAX_TEXT_CHARS
+    assert fake.chat_payloads[0]["format"]["properties"]["text"]["maxLength"] == MAX_TEXT_CHARS
 
     with pytest.raises(DubbingError, match="格式錯誤"):
         engine.translate("too long")
 
     assert engine.translate("repeat") == at_limit
+    chat_payloads = fake.chat_payloads
     retry_options = chat_payloads[3]["options"]
     assert retry_options["temperature"] == REPEAT_RETRY_OPTIONS["temperature"]
     assert retry_options["repeat_penalty"] == REPEAT_RETRY_OPTIONS["repeat_penalty"]
@@ -488,57 +448,44 @@ def test_live_max_text_chars_boundary_and_repeat_options_preserved(monkeypatch):
 
 
 @pytest.mark.parametrize("target", live.LANGUAGES)
-def test_live_translation_targets_are_explicit_and_bad_json_is_rejected(monkeypatch, target):
-    request = Mock(return_value={"message": {"content": json.dumps({"text": "translated"})}})
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(), "ja" if target != "ja" else "en", target)
+def test_live_translation_targets_are_explicit_and_bad_json_is_rejected(target):
+    fake = FakeOllama(
+        {"message": {"content": json.dumps({"text": "translated"})}},
+        {"message": {"content": '{"text":""}'}},
+    )
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "ja" if target != "ja" else "en", target)
     assert engine.translate("example") == "translated"
-    assert live.LANGUAGES[target] in request.call_args.args[2]["messages"][0]["content"]
-    request.return_value = {"message": {"content": '{"text":""}'}}
+    assert live.LANGUAGES[target] in fake.chat_payloads[0]["messages"][0]["content"]
     with pytest.raises(DubbingError, match="格式錯誤"):
         engine.translate("example")
 
 
-def test_live_truncated_structured_answer_is_rejected(monkeypatch):
-    request = Mock(return_value={"message": {"content": json.dumps({"text": "partial"})}, "done_reason": "length"})
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(), "en", "ja")
+def test_live_truncated_structured_answer_is_rejected():
+    fake = FakeOllama({"message": {"content": json.dumps({"text": "partial"})}, "done_reason": "length"})
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "ja")
     with pytest.raises(DubbingError, match="格式錯誤"):
         engine.translate("example")
 
 
-def test_live_truncated_structured_answer_stops_without_retry(monkeypatch):
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": []}
-        return {"message": {"content": json.dumps({"text": "partial"})}, "done_reason": "length"}
-
-    request = Mock(side_effect=response)
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(), "en", "ja")
+def test_live_truncated_structured_answer_stops_without_retry():
+    fake = FakeOllama({"message": {"content": json.dumps({"text": "partial"})}, "done_reason": "length"})
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "ja")
     with pytest.raises(DubbingError, match="格式錯誤"):
         engine.translate("example")
-    assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat"]
+    assert [path for path, _, _ in fake.calls] == ["/api/ps", "/api/chat"]
 
 
-def test_live_truncated_plain_text_retry_raises_segment_error(monkeypatch):
-    def response(settings, endpoint, payload=None, timeout=180):
-        if endpoint == "/api/ps":
-            return {"models": []}
-        if "format" in payload:
-            raise DubbingError("prediction aborted, token repeat limit reached") from HTTPError(
-                settings.ollama_url, 500, "Internal Server Error", {}, None,
-            )
-        return {"message": {"content": "partial"}, "done_reason": "length"}
-
-    request = Mock(side_effect=response)
-    monkeypatch.setattr(live, "ollama_request", request)
-    engine = live.LiveEngine(Settings(), "en", "zh")
+def test_live_truncated_plain_text_retry_raises_segment_error():
+    fake = FakeOllama(
+        (500, "prediction aborted, token repeat limit reached"),
+        {"message": {"content": "partial"}, "done_reason": "length"},
+    )
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     with pytest.raises(live.ChunkTranslationError) as exc_info:
         engine.translate("Hello")
     assert isinstance(exc_info.value.__cause__, DubbingError)
     assert "格式錯誤" in str(exc_info.value.__cause__)
-    assert [call.args[1] for call in request.call_args_list] == ["/api/ps", "/api/chat", "/api/chat"]
+    assert [path for path, _, _ in fake.calls] == ["/api/ps", "/api/chat", "/api/chat"]
 
 
 def test_live_translation_error_uses_chunk_name():
@@ -602,10 +549,6 @@ def test_index_language_options_match_protocol():
     for select_id in ("source", "target"):
         block = re.search(rf'<select id="{select_id}">(.*?)</select>', html, re.S).group(1)
         assert set(re.findall(r'<option value="([^"]+)"', block)) == set(live.PROTOCOL["languages"])
-
-
-# --- fake HTTP adapter (issue #1, part 4) ---
-from fake_ollama import FakeOllama  # noqa: E402
 
 
 def test_live_think_400_over_http_disables_think_and_remembers():
@@ -698,3 +641,9 @@ def test_live_close_releases_ollama_through_injected_opener():
     engine.close()
     assert engine.ollama_loaded is False
     assert fake.calls == [("/api/generate", {"model": "custom:7b", "keep_alive": 0, "stream": False}, 10)]
+
+
+def test_missing_opener_is_refused_before_reaching_real_urlopen():
+    engine = live.LiveEngine(Settings(), "en", "zh")
+    with pytest.raises(AssertionError, match="real urllib.request.urlopen"):
+        engine.translate("Hello")
