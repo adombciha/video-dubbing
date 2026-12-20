@@ -641,3 +641,9 @@ def test_live_close_releases_ollama_through_injected_opener():
     engine.close()
     assert engine.ollama_loaded is False
     assert fake.calls == [("/api/generate", {"model": "custom:7b", "keep_alive": 0, "stream": False}, 10)]
+
+
+def test_missing_opener_is_refused_before_reaching_real_urlopen():
+    engine = live.LiveEngine(Settings(), "en", "zh")
+    with pytest.raises(AssertionError, match="real urllib.request.urlopen"):
+        engine.translate("Hello")
