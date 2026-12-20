@@ -932,3 +932,30 @@ def test_file_mode_think_400_resets_for_next_batch_over_http():
     assert "think" not in payloads[1]
     assert payloads[2]["think"] is False
     assert [s.target for s in segments] == [f"t{n}" for n in range(1, 14)]
+
+
+def test_default_settings_are_refused_before_reaching_real_urlopen(job):
+    before = [s.target for s in job.segments]
+    with pytest.raises(AssertionError, match="real urllib.request.urlopen"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert [s.target for s in job.segments] == before
+
+
+def test_file_mode_translation_posts_chat_to_configured_url_and_wraps_http_error(job):
+    fake = FakeOllama((500, "model runner stopped"))
+    settings = d.Settings(ollama_url="http://ollama.test:1234", ollama_opener=fake)
+    with pytest.raises(d.DubbingError, match=r"Ollama HTTP 500（http://ollama\.test:1234）.*model runner stopped"):
+        d.translate_segments(job.segments, "en", settings)
+    assert [path for path, _, _ in fake.calls] == ["/api/chat"]
+
+
+def test_retry_after_invalid_reply_sends_same_batch_rows_both_times(job):
+    fake = FakeOllama(
+        translation_response([{"id": 1, "text": "only one"}]),
+        translation_response([{"id": 1, "text": "A"}, {"id": 2, "text": "B"}]),
+    )
+    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    first, second = fake.chat_payloads
+    assert first["messages"][1] == second["messages"][1]
+    assert first["messages"][0]["content"] != second["messages"][0]["content"]
+    assert [s.target for s in job.segments] == ["A", "B"]
