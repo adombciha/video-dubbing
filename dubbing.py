@@ -256,6 +256,11 @@ def classify_ollama_error(exc: DubbingError) -> str | None:
     return None
 
 
+def answer_truncated(response) -> bool:
+    """True when Ollama stopped because it hit the output or context length."""
+    return isinstance(response, dict) and response.get("done_reason") == "length"
+
+
 def check_environment(settings: Settings, online=True):
     checks = []
     for label, executable in (("FFmpeg", settings.ffmpeg), ("ffprobe", settings.ffprobe)):
@@ -376,6 +381,8 @@ def translate_segments(segments: list[Segment], target_language: str, settings: 
                     continue
                 raise
             try:
+                if answer_truncated(response):
+                    raise ValueError("answer truncated")
                 rows = json.loads(response["message"]["content"])["segments"]
                 if not isinstance(rows, list) or len(rows) != len(batch):
                     raise ValueError("segment count")

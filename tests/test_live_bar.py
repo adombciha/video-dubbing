@@ -499,6 +499,14 @@ def test_live_translation_targets_are_explicit_and_bad_json_is_rejected(monkeypa
         engine.translate("example")
 
 
+def test_live_truncated_structured_answer_is_rejected(monkeypatch):
+    request = Mock(return_value={"message": {"content": json.dumps({"text": "partial"})}, "done_reason": "length"})
+    monkeypatch.setattr(live, "ollama_request", request)
+    engine = live.LiveEngine(Settings(), "en", "ja")
+    with pytest.raises(DubbingError, match="格式錯誤"):
+        engine.translate("example")
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js required for audio frontend checks")
 def test_audio_frontend_self_checks():
     result = subprocess.run(["node", "--test", str(Path(__file__).with_name("live_bar.test.mjs"))],

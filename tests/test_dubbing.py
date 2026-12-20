@@ -121,6 +121,44 @@ def test_invalid_translation_retries_once_then_applies_complete_batch(monkeypatc
     assert [s.target for s in job.segments] == ["Complete first", "Complete second"]
 
 
+def test_answer_truncated_detects_length_done_reason():
+    assert d.answer_truncated({"done_reason": "length"}) is True
+    assert d.answer_truncated({"done_reason": "stop"}) is False
+    assert d.answer_truncated({}) is False
+    assert d.answer_truncated([]) is False
+    assert d.answer_truncated(None) is False
+
+
+def test_truncated_translation_retries_even_when_json_parses(monkeypatch, job):
+    requests = []
+
+    def request(settings, endpoint, payload):
+        requests.append(copy.deepcopy(payload))
+        if len(requests) == 1:
+            return {**translation_response([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}]),
+                    "done_reason": "length"}
+        assert [s.target for s in job.segments] == ["The product costs 100 dollars.", "Press Start."]
+        return {**translation_response([{"id": 1, "text": "Whole A"}, {"id": 2, "text": "Whole B"}]),
+                "done_reason": "stop"}
+
+    monkeypatch.setattr(d, "ollama_request", request)
+    d.translate_segments(job.segments, "en", d.Settings())
+    assert len(requests) == 2
+    assert "answer truncated" in requests[1]["messages"][0]["content"]
+    assert [s.target for s in job.segments] == ["Whole A", "Whole B"]
+
+
+def test_truncated_translation_twice_raises_without_applying(monkeypatch, job):
+    before = [s.target for s in job.segments]
+    request = Mock(return_value={**translation_response([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}]),
+                                 "done_reason": "length"})
+    monkeypatch.setattr(d, "ollama_request", request)
+    with pytest.raises(d.DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", d.Settings())
+    assert request.call_count == 2
+    assert [s.target for s in job.segments] == before
+
+
 def test_invalid_translation_stops_after_two_calls(monkeypatch, job):
     request = Mock(return_value=translation_response([]))
     monkeypatch.setattr(d, "ollama_request", request)
