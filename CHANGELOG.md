@@ -18,6 +18,7 @@
 - 新增常數 `dubbing.WHISPER_DIR`，取代程式中重複的 `ROOT / "models/whisper"`。
 - 回答是否被截斷（`done_reason` 為 `length`）只在 `dubbing.answer_truncated()` 一處判斷，即時字幕改用它，行為不變。影片配音現在把截斷的回答視為無效：即使 JSON 能解析也不套用，改用該批唯一的一次額外呼叫重試，重試仍被截斷就丟出 `DubbingError`（訊息含 `answer truncated`），不套用任何譯文（#1 決定 4，尚未完成 #1）。
 - 新增詞彙表 `GLOSSARY.md`，定義 Segment、Chunk、File mode、Live mode。即時字幕的翻譯失敗例外 `live_bar.SegmentTranslationError` 改名為 `live_bar.ChunkTranslationError`，行為不變（#1 決定 6，尚未完成 #1）。
+- 影片配音與即時字幕的翻譯請求改由 `dubbing.translation_payload()` 一處組出，兩種模式只在 `keep_alive`、`num_ctx`、`num_predict` 三個參數上不同。`Settings` 新增欄位 `ollama_opener`，預設為 `None`，此時 `ollama_request` 照舊使用 `urllib.request.urlopen`；這個欄位不參與 `Settings` 的比較與 `repr`。請求內容與重試行為都沒有改變（#1 決定 1 與 5，尚未完成 #1）。
 
 ### Tests
 
@@ -26,3 +27,4 @@
 - 新增 `tests/test_cosyvoice_protocol.py`：以假的 torch 與假模型執行真正的 `cosyvoice_worker.py --serve`，檢查輸出檔名、取樣率、計時筆數、失敗回報，以及前綴只有一處定義。既有測試只改了對協定常數與 `reply` 的參照。
 - 兩邊的測試都改用 `protocol.json` 的範例訊息產生假資料，並檢查伺服器實際送出的訊息欄位、`/static/protocol.json` 的 `application/json` 回應，以及 `decode_audio` 的最小長度邊界。
 - 新增 `load_whisper` 的裝置與精度測試、影片配音在 GPU 上的測試，以及即時字幕在無 GPU 時使用 CPU `int8` 的測試。
+- 新增 `tests/fake_ollama.py` 的 `FakeOllama`，以 `Settings(ollama_opener=...)` 注入，不必再 patch 模組全域變數。影片配音與即時字幕各用它測三種情況：400 的 think 錯誤會關掉 `think` 重試、500 的重複輸出錯誤會重試、`done_reason` 為 `length` 的回答視為截斷。另有 `translation_payload` 兩種模式差異的測試，以及預設使用 `urllib.request.urlopen` 的測試。既有測試沒有修改。
