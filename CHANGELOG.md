@@ -25,6 +25,7 @@
 - 共用模組 `cosyvoice_protocol.py`、`dubbing_common.py`、`translation.py` 補齊型別標註，行為沒有改變（#6 第 2 步的標註部分，尚未完成 #6：mypy 檢查與 strict 名單還沒加入）。
 - `cosyvoice_worker.py` 補齊型別標註，行為沒有改變（#6 第 3 步的第一個檔案，尚未完成 #6：`dubbing.py`、`live_bar.py` 的標註、mypy 檢查與 strict 名單還沒加入）。
 - `live_bar.py` 補齊型別標註，行為沒有改變（#6 第 3 步的第二個檔案，尚未完成 #6：`dubbing.py` 的標註、mypy 檢查與 strict 名單還沒加入）。
+- `dubbing.py` 補齊型別標註，行為沒有改變（#6 第 3 步的最後一個檔案，第 3 步到此完成；尚未完成 #6：mypy 檢查與 strict 名單還沒加入）。
 
 ### Removed
 
@@ -48,3 +49,4 @@
 - `tests/test_annotations.py` 也檢查 `cosyvoice_worker.py`：標註完整、沒有缺型別參數的泛型、import 時不求值；另確認解析標註不需要 torch、torchaudio、cosyvoice，且原始碼能以 Python 3.10 語法解析。
 - `tests/test_annotations.py` 也檢查 `live_bar.py`，並新增測試檢查類別方法與巢狀函式的標註，以及 `LiveEngine`、`decode_audio`、`parse_config` 的型別。另外檢查 `create_app`、`run_engine` 等其餘函式的型別，並確認 `/` 路由沒有因此產生 response model。
 - `tests/test_live_bar.py` 新增兩項測試：第一則訊息是二進位資料時回報語言錯誤；沒有開啟過的 `LiveEngine` 關閉時不會連 Ollama。
+- `tests/test_annotations.py` 也檢查 `dubbing.py`，並新增測試檢查介面與即時字幕會用到的函式、`CosyVoiceSession` 及其他函式的型別，另用幾個實際回傳值核對標註。
