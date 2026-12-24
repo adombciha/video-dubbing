@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import collections.abc
 import inspect
 import subprocess
 import sys
+import types
 import typing
+import wave
 from pathlib import Path
 
 import numpy as np
@@ -283,3 +286,62 @@ def test_cosyvoice_session_signatures_match_the_render_loop():
         "request": Path | None,
         "return": type(None),
     }
+
+
+@pytest.mark.parametrize(
+    ("function", "expected"),
+    [
+        (dubbing.SpeechTimingError.__init__,
+         dict(message=str, timing=dict[int, dict[str, typing.Any]] | None, return_=type(None))),
+        (dubbing.atomic_json, dict(path=Path, value=object, return_=type(None))),
+        (dubbing.run_command, dict(command=list[str], timeout=int, return_=str)),
+        (dubbing.CosyVoiceSession.__exit__,
+         dict(exc_type=type[BaseException] | None, exc=BaseException | None,
+              traceback=types.TracebackType | None, return_=type(None))),
+        (dubbing.probe_video, dict(path=Path, settings=dubbing_common.Settings, return_=float)),
+        (dubbing.wav_info, dict(path=Path, return_=int)),
+        (dubbing.write_srt,
+         dict(path=Path, segments=list[dubbing_common.Segment], ends=list[float],
+              translated=bool, return_=type(None))),
+        (dubbing.transcribe_worker, dict(args=argparse.Namespace, return_=type(None))),
+        (dubbing.main, dict(return_=int)),
+    ],
+    ids=lambda value: getattr(value, "__qualname__", ""),
+)
+def test_remaining_dubbing_signatures_match_their_callers(function, expected):
+    hints = typing.get_type_hints(function)
+    hints["return_"] = hints.pop("return")
+    assert hints == expected
+
+
+def test_dubbing_runtime_values_match_the_annotated_return_types(monkeypatch, tmp_path, capsys):
+    # An annotation that lies would pass the presence checks, so compare real return values.
+    settings = dubbing_common.Settings(
+        ffmpeg="missing-ffmpeg",
+        ffprobe="missing-ffprobe",
+        whisper_model=str(tmp_path),
+        cosyvoice_python="missing-python",
+        cosyvoice_root=tmp_path,
+        cosyvoice_model=tmp_path,
+    )
+    checks = dubbing.check_environment(settings, online=False)
+    assert checks
+    assert all([type(item) for item in check] == [str, bool, str] for check in checks)
+
+    monkeypatch.setattr(dubbing.Settings, "from_env", classmethod(lambda cls: settings))
+    monkeypatch.setattr(sys, "argv", ["dubbing.py", "check", "--offline"])
+    assert dubbing.main() == 1
+    assert "MISSING FFmpeg" in capsys.readouterr().out
+
+    # ffprobe may report whole seconds; the result must still be a float.
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    reply = '{"streams":[{"codec_type":"video"},{"codec_type":"audio"}],"format":{"duration":"4"}}'
+    monkeypatch.setattr(dubbing, "run_command", lambda *args, **kwargs: reply)
+    assert type(dubbing.probe_video(video, settings)) is float
+
+    tone = tmp_path / "tone.wav"
+    with wave.open(str(tone), "wb") as target:
+        target.setparams((1, 2, dubbing.SAMPLE_RATE, 0, "NONE", "not compressed"))
+        target.writeframes((1000).to_bytes(2, "little", signed=True) * 10)
+    assert type(dubbing.wav_info(tone)) is int
