@@ -20,9 +20,14 @@ def cosyvoice_modules(monkeypatch):
     torch = SimpleNamespace(cat=Mock(return_value=speech), __version__="test", cuda=SimpleNamespace(is_available=lambda: False))
     audio = SimpleNamespace(functional=SimpleNamespace(resample=Mock(return_value=speech)), save=Mock())
     chunks = [Mock(), Mock()]
-    model = SimpleNamespace(sample_rate=22050, inference_cross_lingual=Mock(return_value=iter([
-        {"tts_speech": chunks[0]}, {"tts_speech": chunks[1]},
-    ])))
+    model = SimpleNamespace(
+        sample_rate=22050,
+        frontend=SimpleNamespace(spk2info={}, speech_tokenizer_session=object()),
+        inference_cross_lingual=Mock(return_value=iter([
+            {"tts_speech": chunks[0]}, {"tts_speech": chunks[1]},
+        ])),
+    )
+    model.add_zero_shot_spk = Mock(side_effect=lambda text, reference, spk: model.frontend.spk2info.update({spk: {}}))
     factory = Mock(return_value=model)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torchaudio", audio)
@@ -31,15 +36,21 @@ def cosyvoice_modules(monkeypatch):
     return SimpleNamespace(torch=torch, audio=audio, model=model, factory=factory, chunks=chunks)
 
 
+def serve_request(monkeypatch, tmp_path, request):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(cosyvoice_protocol.format_request(request)))
+    monkeypatch.setattr(sys, "argv", ["cosyvoice_worker.py", "--root", str(tmp_path), "--model", str(tmp_path), "--serve"])
+    cosyvoice_worker.main()
+
+
 def test_cosyvoice_worker_uses_cross_language_api_and_combines_all_chunks(monkeypatch, tmp_path, cosyvoice_modules):
     request = tmp_path / "request.json"
     reference = str(tmp_path / "reference.wav")
     request.write_text(json.dumps({"reference": reference, "segments": [{"id": 1, "target": "Hello"}]}))
-    monkeypatch.setattr(sys, "argv", ["cosyvoice_worker.py", str(request), "--root", str(tmp_path), "--model", str(tmp_path)])
-    cosyvoice_worker.main()
+    serve_request(monkeypatch, tmp_path, request)
     modules = cosyvoice_modules
     modules.model.inference_cross_lingual.assert_called_once_with(
         "You are a helpful assistant.<|endofprompt|>Hello", reference, stream=False,
+        zero_shot_spk_id=cosyvoice_worker.REFERENCE_ID,
     )
     modules.torch.cat.assert_called_once_with([chunk.cpu() for chunk in modules.chunks], dim=1)
     modules.audio.functional.resample.assert_called_once_with(modules.torch.cat.return_value, 22050, 24000)
@@ -54,13 +65,15 @@ def test_cosyvoice_check_does_not_load_weights(monkeypatch, tmp_path, cosyvoice_
     cosyvoice_modules.factory.assert_not_called()
 
 
-def test_cosyvoice_empty_generation_is_an_error(monkeypatch, tmp_path, cosyvoice_modules):
+def test_cosyvoice_empty_generation_is_an_error(monkeypatch, tmp_path, cosyvoice_modules, capsys):
     request = tmp_path / "request.json"
     request.write_text(json.dumps({"reference": "reference.wav", "segments": [{"id": 1, "target": "Hello"}]}))
     cosyvoice_modules.model.inference_cross_lingual.return_value = iter([])
-    monkeypatch.setattr(sys, "argv", ["cosyvoice_worker.py", str(request), "--root", str(tmp_path), "--model", str(tmp_path)])
     with pytest.raises(RuntimeError, match="no audio"):
-        cosyvoice_worker.main()
+        serve_request(monkeypatch, tmp_path, request)
+    replies = [json.loads(cosyvoice_protocol.parse_reply(line)) for line in capsys.readouterr().out.splitlines()]
+    assert [item["status"] for item in replies] == ["ready", "error"]
+    assert "no audio" in replies[-1]["error"]
 
 
 @pytest.mark.parametrize("cuda", [False, True])

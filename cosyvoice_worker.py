@@ -12,14 +12,13 @@ import cosyvoice_protocol as protocol
 REFERENCE_ID = "dubbing-reference"
 
 
-def synthesize(model, request_path, torch, torchaudio, timings, cached_reference=False):
+def synthesize(model, request_path, torch, torchaudio, timings):
     request = json.loads(request_path.read_text(encoding="utf-8"))
     for segment in request["segments"]:
         with protocol.timed_phase(timings, "speech", attempt=request_path.parent.name, segment_id=segment["id"]):
             text = "You are a helpful assistant.<|endofprompt|>" + segment["target"]
-            options = {"zero_shot_spk_id": REFERENCE_ID} if cached_reference else {}
             chunks = [item["tts_speech"].cpu() for item in model.inference_cross_lingual(
-                text, request["reference"], stream=False, **options,
+                text, request["reference"], stream=False, zero_shot_spk_id=REFERENCE_ID,
             )]
             if not chunks:
                 raise RuntimeError(f"CosyVoice returned no audio for segment {segment['id']}")
@@ -52,7 +51,7 @@ def serve(model, torch, torchaudio, timings, stream):
                 del model.frontend.speech_tokenizer_session
                 gc.collect()
             reference = request["reference"]
-        synthesize(model, request_path, torch, torchaudio, timings, cached_reference=True)
+        synthesize(model, request_path, torch, torchaudio, timings)
         if torch.cuda.is_available():
             with protocol.timed_phase(timings, "park_cpu", attempt=request_path.parent.name):
                 torch.cuda.synchronize()
@@ -71,15 +70,14 @@ def serve(model, torch, torchaudio, timings, stream):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("request", nargs="?")
     parser.add_argument("--root", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--timings", type=Path)
     args = parser.parse_args()
-    if not args.check and not args.request and not args.serve:
-        parser.error("request is required unless --check or --serve is specified")
+    if not args.check and not args.serve:
+        parser.error("--check or --serve is required")
     root = Path(args.root).resolve()
     sys.path.insert(0, str(root))
     sys.path.insert(0, str(root / "third_party/Matcha-TTS"))
@@ -96,10 +94,7 @@ def main():
                 return
             with protocol.timed_phase(args.timings, "model_load"):
                 model = AutoModel(model_dir=str(Path(args.model).resolve()))
-            if args.serve:
-                serve(model, torch, torchaudio, args.timings, control)
-            else:
-                synthesize(model, Path(args.request).resolve(), torch, torchaudio, args.timings)
+            serve(model, torch, torchaudio, args.timings, control)
     except Exception as exc:
         if args.serve:
             protocol.reply(control, "error", error=str(exc))

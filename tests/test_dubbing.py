@@ -63,9 +63,14 @@ def chat_reply(rows, done_reason=None):
 
 @pytest.fixture
 def fake_cosyvoice_session(monkeypatch):
+    def unset(request):
+        raise AssertionError("set fake_cosyvoice_session.synthesize first")
+
+    fake = SimpleNamespace(synthesize=unset)
+
     class Session:
         def __init__(self, settings, folder):
-            self.settings = settings
+            pass
 
         def __enter__(self):
             return self
@@ -74,10 +79,10 @@ def fake_cosyvoice_session(monkeypatch):
             pass
 
         def synthesize(self, request):
-            d.run_command([self.settings.cosyvoice_python, str(d.ROOT / "cosyvoice_worker.py"), str(request),
-                           "--root", str(self.settings.cosyvoice_root), "--model", str(self.settings.cosyvoice_model)])
+            fake.synthesize(request)
 
     monkeypatch.setattr(d, "CosyVoiceSession", Session)
+    return fake
 
 
 def test_translations_preserve_ids_and_release_ollama(job):
@@ -575,17 +580,18 @@ def test_render_outputs_and_keeps_original_untouched(monkeypatch, job, tmp_path,
     before = job.video.read_bytes()
     commands = []
 
+    def synthesize(path):
+        for n in [1, 2]:
+            make_wav(path.parent / f"speech-{n}.wav", 0.6)
+
     def run(command, **kwargs):
         commands.append(command)
-        if "cosyvoice_worker.py" in command[1]:
-            request_path = Path(command[2])
-            for n in [1, 2]:
-                make_wav(request_path.parent / f"speech-{n}.wav", 0.6)
-        elif command[-1].endswith(".wav"):
+        if command[-1].endswith(".wav"):
             make_wav(Path(command[-1]), 3)
         else:
             Path(command[-1]).write_bytes(b"rendered")
 
+    fake_cosyvoice_session.synthesize = synthesize
     monkeypatch.setattr(d, "run_command", run)
     output, translated, source = d.render_job(job, None, settings)
     assert output.read_bytes() == b"rendered"
@@ -610,19 +616,20 @@ def test_render_shortens_only_overflow_and_limits_retries(monkeypatch, job, tmp_
     saved = (job.folder / "job.json").read_bytes()
     requests = []
 
+    def synthesize(path):
+        request = json.loads(path.read_text())
+        requests.append(request)
+        for segment in request["segments"]:
+            seconds = durations[len(requests) - 1] if segment["id"] == 1 else 0.6
+            make_wav(path.parent / f"speech-{segment['id']}.wav", seconds)
+
     def run(command, **kwargs):
-        if command[1] == str(d.ROOT / "cosyvoice_worker.py"):
-            path = Path(command[2])
-            request = json.loads(path.read_text())
-            requests.append(request)
-            for segment in request["segments"]:
-                seconds = durations[len(requests) - 1] if segment["id"] == 1 else 0.6
-                make_wav(path.parent / f"speech-{segment['id']}.wav", seconds)
-        elif command[-1].endswith(".wav"):
+        if command[-1].endswith(".wav"):
             make_wav(Path(command[-1]), 3)
         else:
             Path(command[-1]).write_bytes(b"rendered")
 
+    fake_cosyvoice_session.synthesize = synthesize
     monkeypatch.setattr(d, "run_command", run)
     if durations[-1] == 3:
         with pytest.raises(d.SpeechTimingError, match="兩輪"):
@@ -658,19 +665,20 @@ def test_shorten_timing_is_written_by_main_program_only(monkeypatch, job, tmp_pa
     settings = replace(Settings(), cosyvoice_model=model, ollama_opener=fake)
     requests = []
 
+    def synthesize(path):
+        request = json.loads(path.read_text())
+        requests.append(request)
+        for segment in request["segments"]:
+            seconds = durations[len(requests) - 1] if segment["id"] == 1 else 0.6
+            make_wav(path.parent / f"speech-{segment['id']}.wav", seconds)
+
     def run(command, **kwargs):
-        if command[1] == str(d.ROOT / "cosyvoice_worker.py"):
-            path = Path(command[2])
-            request = json.loads(path.read_text())
-            requests.append(request)
-            for segment in request["segments"]:
-                seconds = durations[len(requests) - 1] if segment["id"] == 1 else 0.6
-                make_wav(path.parent / f"speech-{segment['id']}.wav", seconds)
-        elif command[-1].endswith(".wav"):
+        if command[-1].endswith(".wav"):
             make_wav(Path(command[-1]), 3)
         else:
             Path(command[-1]).write_bytes(b"rendered")
 
+    fake_cosyvoice_session.synthesize = synthesize
     monkeypatch.setattr(d, "run_command", run)
     if durations[-1] == 3:
         with pytest.raises(d.SpeechTimingError):
@@ -700,21 +708,22 @@ def test_failed_automatic_fitting_never_changes_user_translations(monkeypatch, j
     saved = (job.folder / "job.json").read_bytes()
     calls = []
 
+    def synthesize(path):
+        request = json.loads(path.read_text())
+        calls.append(request)
+        if len(calls) == 2 and failure == "speech":
+            raise DubbingError("speech failed")
+        for segment in request["segments"]:
+            make_wav(path.parent / f"speech-{segment['id']}.wav",
+                     3 if segment["id"] == 1 and len(calls) == 1 else 0.6)
+
     def run(command, **kwargs):
-        if command[1] == str(d.ROOT / "cosyvoice_worker.py"):
-            path = Path(command[2])
-            request = json.loads(path.read_text())
-            calls.append(request)
-            if len(calls) == 2 and failure == "speech":
-                raise DubbingError("speech failed")
-            for segment in request["segments"]:
-                make_wav(path.parent / f"speech-{segment['id']}.wav",
-                         3 if segment["id"] == 1 and len(calls) == 1 else 0.6)
-        elif command[-1].endswith(".wav"):
+        if command[-1].endswith(".wav"):
             make_wav(Path(command[-1]), 3)
         else:
             raise DubbingError("mux failed")
 
+    fake_cosyvoice_session.synthesize = synthesize
     monkeypatch.setattr(d, "run_command", run)
     with pytest.raises(DubbingError):
         d.render_job(job, None, settings)
@@ -744,18 +753,14 @@ def test_real_ffmpeg_timing_and_browser_compatible_mux(tmp_path, monkeypatch, ne
     original_bytes = video.read_bytes()
     speech_requests = []
 
-    def synthesize_only(command, **kwargs):
-        if len(command) > 1 and command[1] == str(d.ROOT / "cosyvoice_worker.py"):
-            request_path = Path(command[2])
-            segments = json.loads(request_path.read_text())["segments"]
-            speech_requests.append([segment["id"] for segment in segments])
-            for segment in segments:
-                seconds = (3 if needs_shortening and len(speech_requests) == 1 else 2.1) if segment["id"] == 1 else 1
-                make_wav(request_path.parent / f"speech-{segment['id']}.wav", seconds)
-            return ""
-        return real_run(command, **kwargs)
+    def synthesize(path):
+        segments = json.loads(path.read_text())["segments"]
+        speech_requests.append([segment["id"] for segment in segments])
+        for segment in segments:
+            seconds = (3 if needs_shortening and len(speech_requests) == 1 else 2.1) if segment["id"] == 1 else 1
+            make_wav(path.parent / f"speech-{segment['id']}.wav", seconds)
 
-    monkeypatch.setattr(d, "run_command", synthesize_only)
+    fake_cosyvoice_session.synthesize = synthesize
     output, translation, source = d.render_job(job, str(reference), settings)
     assert abs(d.probe_video(output, settings) - duration) < 0.1
     with wave.open(str(output.parent / "dubbed.wav"), "rb") as result:
