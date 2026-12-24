@@ -54,3 +54,12 @@ class Settings:
             ffprobe=os.getenv("FFPROBE", "ffprobe"),
             output_root=Path(os.getenv("DUBBING_OUTPUT_DIR", str(cls.output_root))).resolve(),
         )
+
+
+@dataclass
+class Segment:
+    id: int
+    start: float
+    end: float
+    source: str
+    target: str = ""
