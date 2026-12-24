@@ -21,6 +21,7 @@ import wave
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 import cosyvoice_protocol as protocol
 
@@ -284,6 +285,58 @@ def translation_payload(settings: Settings, system: str, user: str, *, keep_aliv
     return payload
 
 
+@dataclass(frozen=True)
+class TranslationAttempt:
+    """What one Ollama call asks for and how its answer is read."""
+    system: str
+    parse: Callable[[str], Any]
+    schema: dict | None = None
+    extra_options: dict | None = None
+    timeout: int = 180
+
+
+def request_translation(
+    settings: Settings, user: str, attempt: TranslationAttempt, *, keep_alive: int | str, invalid_message: str,
+    on_repeat_limit: Callable[[TranslationAttempt], TranslationAttempt],
+    on_invalid: Callable[[TranslationAttempt, Exception], TranslationAttempt] | None = None,
+    on_think_unsupported: Callable[[], None] | None = None,
+    num_ctx: int | None = None, num_predict: int | None = None, disable_thinking: bool = True,
+) -> Any:
+    """Send one translation and return attempt.parse(answer), with at most one extra call.
+
+    The callbacks choose the replacement attempt after a repeat limit or an invalid answer. A mode that
+    passes on_think_unsupported remembers the result, so its resend without "think" is not that extra call.
+    """
+    retried = False
+    while True:
+        payload = translation_payload(
+            settings, attempt.system, user, keep_alive=keep_alive, schema=attempt.schema, num_ctx=num_ctx,
+            num_predict=num_predict, extra_options=attempt.extra_options, disable_thinking=disable_thinking)
+        try:
+            response = ollama_request(settings, "/api/chat", payload, timeout=attempt.timeout)
+        except DubbingError as exc:
+            kind = classify_ollama_error(exc)
+            if kind == "think_unsupported" and disable_thinking and (on_think_unsupported or not retried):
+                disable_thinking = False
+                if on_think_unsupported:
+                    on_think_unsupported()
+                else:
+                    retried = True
+                continue
+            if kind == "repeat_limit" and not retried:
+                attempt, retried = on_repeat_limit(attempt), True
+                continue
+            raise
+        try:
+            if answer_truncated(response):
+                raise ValueError("answer truncated")
+            return attempt.parse(response["message"]["content"])
+        except (KeyError, TypeError, ValueError) as exc:
+            if on_invalid is None or retried:
+                raise DubbingError(invalid_message.format(reason=exc)) from exc
+            attempt, retried = on_invalid(attempt, exc), True
+
+
 def check_environment(settings: Settings, online=True):
     checks = []
     for label, executable in (("FFmpeg", settings.ffmpeg), ("ffprobe", settings.ffprobe)):
@@ -353,6 +406,21 @@ def validate_segments(segments: list[Segment], duration: float):
         previous_end = segment.end
 
 
+def parse_segment_translations(content: str, batch: list[Segment]) -> list[str]:
+    rows = json.loads(content)["segments"]
+    if not isinstance(rows, list) or len(rows) != len(batch):
+        raise ValueError("segment count")
+    translations = []
+    for source, row in zip(batch, rows):
+        if type(row["id"]) is not int or row["id"] != source.id:
+            raise ValueError("segment id")
+        value = row["text"]
+        if not isinstance(value, str) or not value.strip() or len(value) > MAX_TEXT_CHARS:
+            raise ValueError("empty or excessive text")
+        translations.append(value.strip())
+    return translations
+
+
 def translate_segments(segments: list[Segment], target_language: str, settings: Settings, progress=lambda *_: None, *, timing=None):
     if target_language not in TARGET_LANGUAGES:
         raise DubbingError("不支援的翻譯語系。")
@@ -387,43 +455,15 @@ def translate_segments(segments: list[Segment], target_language: str, settings: 
             "Do not merge, omit, or add segments. Return JSON only, matching this schema: "
             + json.dumps(schema)
         )
-        disable_thinking, extra_options = True, None
-        for attempt in range(2):
-            payload = translation_payload(
-                settings, system, json.dumps(inputs, ensure_ascii=False), keep_alive=0, schema=schema,
-                extra_options=extra_options, disable_thinking=disable_thinking,
-            )
-            try:
-                response = ollama_request(settings, "/api/chat", payload)
-            except DubbingError as exc:
-                kind = classify_ollama_error(exc)
-                if attempt == 0 and kind == "think_unsupported":
-                    disable_thinking = False
-                    continue
-                if attempt == 0 and kind == "repeat_limit":
-                    extra_options = REPEAT_RETRY_OPTIONS
-                    continue
-                raise
-            try:
-                if answer_truncated(response):
-                    raise ValueError("answer truncated")
-                rows = json.loads(response["message"]["content"])["segments"]
-                if not isinstance(rows, list) or len(rows) != len(batch):
-                    raise ValueError("segment count")
-                translations = []
-                for source, row in zip(batch, rows):
-                    if type(row["id"]) is not int or row["id"] != source.id:
-                        raise ValueError("segment id")
-                    value = row["text"]
-                    if not isinstance(value, str) or not value.strip() or len(value) > MAX_TEXT_CHARS:
-                        raise ValueError("empty or excessive text")
-                    translations.append(value.strip())
-            except (KeyError, TypeError, ValueError) as exc:
-                if attempt == 0:
-                    system += f" Previous response was invalid ({exc}); correct it and return exactly ids {ids}."
-                    continue
-                raise DubbingError(f"翻譯回傳缺段、重複或格式錯誤，未套用這批翻譯；已重試一次（{exc}）。") from exc
-            break
+        translations = request_translation(
+            settings, json.dumps(inputs, ensure_ascii=False),
+            TranslationAttempt(system, lambda content: parse_segment_translations(content, batch), schema=schema),
+            keep_alive=0,
+            invalid_message="翻譯回傳缺段、重複或格式錯誤，未套用這批翻譯；已重試一次（{reason}）。",
+            on_repeat_limit=lambda attempt: replace(attempt, extra_options=REPEAT_RETRY_OPTIONS),
+            on_invalid=lambda attempt, exc: replace(
+                attempt, system=f"{attempt.system} Previous response was invalid ({exc}); correct it and return exactly ids {ids}."),
+        )
         for segment, translation in zip(batch, translations):
             segment.target = translation
         progress(min((offset + len(batch)) / len(segments), 1), "翻譯中")

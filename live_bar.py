@@ -17,8 +17,8 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from dubbing import (MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings, answer_truncated,
-                     classify_ollama_error, load_whisper, ollama_request, translation_payload)
+from dubbing import (MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings, TranslationAttempt,
+                     load_whisper, ollama_request, request_translation)
 
 ASSETS = Path(__file__).resolve().parent / "live"
 PROTOCOL = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
@@ -49,6 +49,12 @@ def parse_config(text):
         return data["source"], data["target"]
     except (ValueError, AttributeError, TypeError) as exc:
         raise DubbingError("請選擇繁體中文、英文或日文。") from exc
+
+
+def checked_text(text: object) -> str:
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS:
+        raise ValueError("translation text")
+    return text.strip()
 
 
 class LiveEngine:
@@ -114,48 +120,30 @@ class LiveEngine:
         )
         schema = {"type": "object", "properties": {"text": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_CHARS}},
                   "required": ["text"], "additionalProperties": False}
-        payload = translation_payload(
-            self.settings, instruction + " Return only JSON with a text field.", source, keep_alive="3m",
-            schema=schema, num_ctx=self.ollama_context, num_predict=256, disable_thinking=self.no_thinking,
-        )
-        try:
-            return self._translation_text(self._chat(payload), structured=True)
-        except DubbingError as exc:
-            if classify_ollama_error(exc) != "repeat_limit":
-                raise
+        plain_retry = False
+
+        def retry_as_plain_text(attempt: TranslationAttempt) -> TranslationAttempt:
+            nonlocal plain_retry
+            plain_retry = True
             LOGGER.warning("Ollama stopped repetitive output for %s; retrying as plain text", self.settings.ollama_model)
+            return TranslationAttempt(instruction + " Return only the translated text.", checked_text,
+                                      extra_options=REPEAT_RETRY_OPTIONS, timeout=12)
 
-        payload = translation_payload(
-            self.settings, instruction + " Return only the translated text.", source, keep_alive="3m",
-            num_ctx=self.ollama_context, num_predict=256, extra_options=REPEAT_RETRY_OPTIONS,
-            disable_thinking=self.no_thinking,
-        )
+        def remember_thinking_unsupported() -> None:
+            self.no_thinking = False
+
+        first = TranslationAttempt(instruction + " Return only JSON with a text field.",
+                                   lambda content: checked_text(json.loads(content)["text"]), schema=schema, timeout=45)
         try:
-            response = self._chat(payload, timeout=12)
-            return self._translation_text(response, structured=False)
+            return request_translation(
+                self.settings, source, first, keep_alive="3m", num_ctx=self.ollama_context, num_predict=256,
+                disable_thinking=self.no_thinking, invalid_message="翻譯回應不完整或格式錯誤，請停止後重新開始。",
+                on_repeat_limit=retry_as_plain_text, on_think_unsupported=remember_thinking_unsupported,
+            )
         except DubbingError as exc:
+            if not plain_retry:
+                raise
             raise ChunkTranslationError("本段翻譯失敗，顯示原文。") from exc
-
-    def _chat(self, payload, timeout=45):
-        try:
-            return ollama_request(self.settings, "/api/chat", payload, timeout=timeout)
-        except DubbingError as exc:
-            if self.no_thinking and classify_ollama_error(exc) == "think_unsupported":
-                self.no_thinking = False
-                payload.pop("think")
-                return ollama_request(self.settings, "/api/chat", payload, timeout=timeout)
-            raise
-
-    @staticmethod
-    def _translation_text(response, *, structured):
-        try:
-            content = response["message"]["content"]
-            text = json.loads(content)["text"] if structured else content
-            if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS or answer_truncated(response):
-                raise ValueError("translation text")
-            return text.strip()
-        except (ValueError, KeyError, TypeError) as exc:
-            raise DubbingError("翻譯回應不完整或格式錯誤，請停止後重新開始。") from exc
 
     def close(self):
         try:
