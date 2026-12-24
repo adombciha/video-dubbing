@@ -77,3 +77,37 @@ def test_protocol_annotations_describe_the_wire_helpers():
         "return": Path,
     }
     assert typing.get_type_hints(cosyvoice_protocol.timed_phase)["path"] == Path | None
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("speech_name", dict(segment_id=int, return_=str)),
+        ("format_request", dict(path=Path, return_=str)),
+        ("reply", dict(stream=typing.TextIO, status=str, details=typing.Any, return_=type(None))),
+        ("timed_phase", dict(path=Path | None, phase=str, details=typing.Any,
+                             return_=collections.abc.Iterator[None])),
+    ],
+)
+def test_protocol_signatures_match_what_callers_pass_and_get(name, expected):
+    hints = typing.get_type_hints(getattr(cosyvoice_protocol, name))
+    hints["return_"] = hints.pop("return")
+    assert hints == expected
+
+
+def test_protocol_annotations_are_not_evaluated_by_the_worker_interpreter():
+    # The worker may run an older Python, where evaluating `str | None` at import fails.
+    for fn in module_functions(cosyvoice_protocol):
+        assert all(isinstance(value, str) for value in fn.__annotations__.values()), fn.__name__
+
+
+@pytest.mark.parametrize(
+    ("owner", "field", "expected"),
+    [
+        (dubbing_common.Settings, "ollama_opener", collections.abc.Callable[..., typing.Any] | None),
+        (translation.TranslationAttempt, "schema", dict[str, typing.Any] | None),
+        (translation.TranslationAttempt, "extra_options", dict[str, typing.Any] | None),
+    ],
+)
+def test_formerly_bare_fields_declare_their_type_arguments(owner, field, expected):
+    assert typing.get_type_hints(owner)[field] == expected
