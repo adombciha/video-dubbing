@@ -7,25 +7,22 @@ import array
 import importlib.util
 import json
 import math
-import os
 import queue
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-import urllib.error
-import urllib.parse
-import urllib.request
 import wave
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import cosyvoice_protocol as protocol
+from dubbing_common import ROOT, DubbingError, Settings
+from translation import answer_truncated, classify_ollama_error, ollama_request, translation_payload
 
-ROOT = Path(__file__).resolve().parent
 WHISPER_DIR = ROOT / "models/whisper"
 SAMPLE_RATE = protocol.SAMPLE_RATE
 # Main-program timing log; worker timings go to protocol.TIMING_NAME.
@@ -40,54 +37,10 @@ TARGET_LANGUAGES = {"en": "natural spoken English", "zh": "自然口語的繁體
 MEDIA_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
 
 
-class DubbingError(RuntimeError):
-    pass
-
-
 class SpeechTimingError(DubbingError):
     def __init__(self, message, timing=None):
         super().__init__(message)
         self.timing = timing or {}
-
-
-@dataclass(frozen=True)
-class Settings:
-    ollama_url: str = "http://localhost:11434"
-    ollama_model: str = "gemma4:latest"
-    whisper_model: str = "small"
-    asr_device: str = "auto"
-    cosyvoice_root: Path = ROOT / "vendor/CosyVoice"
-    cosyvoice_model: Path = ROOT / "models/Fun-CosyVoice3-0.5B"
-    cosyvoice_python: str = sys.executable
-    ffmpeg: str = "ffmpeg"
-    ffprobe: str = "ffprobe"
-    output_root: Path = ROOT / "data/jobs"
-    # Tests inject a fake HTTP adapter here; None means urllib.request.urlopen.
-    ollama_opener: Callable | None = field(default=None, compare=False, repr=False)
-
-    @classmethod
-    def from_env(cls):
-        # Reuse connection values only; never import or mutate the other project.
-        config_path = Path.home() / "multi-agents/.ai-company/config.json"
-        config = {}
-        if config_path.is_file():
-            try:
-                value = json.loads(config_path.read_text(encoding="utf-8"))
-                config = value if isinstance(value, dict) else {}
-            except (OSError, ValueError):
-                pass
-        return cls(
-            ollama_url=os.getenv("OLLAMA_URL", config.get("ollama_url", cls.ollama_url)),
-            ollama_model=os.getenv("OLLAMA_MODEL", config.get("ollama_model", cls.ollama_model)),
-            whisper_model=os.getenv("WHISPER_MODEL", "small"),
-            asr_device=os.getenv("ASR_DEVICE", "auto"),
-            cosyvoice_root=Path(os.getenv("COSYVOICE_ROOT", str(cls.cosyvoice_root))).resolve(),
-            cosyvoice_model=Path(os.getenv("COSYVOICE_MODEL_DIR", str(cls.cosyvoice_model))).resolve(),
-            cosyvoice_python=os.getenv("COSYVOICE_PYTHON", sys.executable),
-            ffmpeg=os.getenv("FFMPEG", "ffmpeg"),
-            ffprobe=os.getenv("FFPROBE", "ffprobe"),
-            output_root=Path(os.getenv("DUBBING_OUTPUT_DIR", str(cls.output_root))).resolve(),
-        )
 
 
 @dataclass
@@ -225,64 +178,6 @@ class CosyVoiceSession:
 
     def __exit__(self, exc_type, exc, traceback):
         self.close(abort=exc_type is not None)
-
-
-def ollama_request(settings: Settings, endpoint: str, payload=None, timeout=180):
-    parsed = urllib.parse.urlsplit(settings.ollama_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.query or parsed.fragment:
-        raise DubbingError("OLLAMA_URL 必須是有效的 HTTP 或 HTTPS 位址。")
-    request = urllib.request.Request(
-        settings.ollama_url.rstrip("/") + endpoint,
-        data=None if payload is None else json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with (settings.ollama_opener or urllib.request.urlopen)(request, timeout=timeout) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as exc:
-        with exc:
-            detail = exc.read(2048).decode("utf-8", errors="replace").strip()
-        raise DubbingError(f"Ollama HTTP {exc.code}（{settings.ollama_url}）：{detail or exc.reason}") from exc
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        raise DubbingError(f"Ollama 請求失敗（{settings.ollama_url}）：{exc}") from exc
-
-
-def classify_ollama_error(exc: DubbingError) -> str | None:
-    """Return "think_unsupported", "repeat_limit" or None for an ollama_request failure."""
-    cause = exc.__cause__
-    if not isinstance(cause, urllib.error.HTTPError):
-        return None
-    message = str(exc).lower()
-    if cause.code == 400 and "think" in message:
-        return "think_unsupported"
-    if cause.code == 500 and "token repeat limit reached" in message:
-        return "repeat_limit"
-    return None
-
-
-def answer_truncated(response) -> bool:
-    """True when Ollama stopped because it hit the output or context length."""
-    return isinstance(response, dict) and response.get("done_reason") == "length"
-
-
-def translation_payload(settings: Settings, system: str, user: str, *, keep_alive, schema=None,
-                        num_ctx=None, num_predict=None, extra_options=None, disable_thinking=True):
-    """One Ollama chat payload for both modes; File mode and Live mode differ only in keep_alive, num_ctx and num_predict."""
-    options = {"temperature": 0}
-    if num_ctx is not None:
-        options["num_ctx"] = num_ctx
-    if num_predict is not None:
-        options["num_predict"] = num_predict
-    options.update(extra_options or {})
-    payload = {
-        "model": settings.ollama_model, "stream": False, "keep_alive": keep_alive, "options": options,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-    }
-    if schema is not None:
-        payload["format"] = schema
-    if disable_thinking:
-        payload["think"] = False
-    return payload
 
 
 @dataclass(frozen=True)

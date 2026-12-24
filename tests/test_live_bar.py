@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import live_bar as live
-from dubbing import MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings
+from dubbing import MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS
+from dubbing_common import DubbingError, Settings
 from fake_ollama import FakeOllama
 
 

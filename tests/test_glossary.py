@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 
 import live_bar as live
-from dubbing import Settings
+from dubbing_common import Settings
 
 ROOT = Path(__file__).resolve().parent.parent
 

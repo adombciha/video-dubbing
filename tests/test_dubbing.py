@@ -6,6 +6,7 @@ import math
 import shutil
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import wave
 from dataclasses import replace
@@ -17,6 +18,8 @@ import pytest
 
 import cosyvoice_protocol as protocol
 import dubbing as d
+import translation
+from dubbing_common import DubbingError, Settings
 from fake_ollama import FakeOllama
 
 
@@ -79,7 +82,7 @@ def fake_cosyvoice_session(monkeypatch):
 
 def test_translations_preserve_ids_and_release_ollama(job):
     fake = FakeOllama(translation_response([{"id": 1, "text": " Price: $100. "}, {"id": 2, "text": "Press Start."}]))
-    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert [s.target for s in job.segments] == ["Price: $100.", "Press Start."]
     payload = fake.chat_payloads[-1]
     assert payload["keep_alive"] == 0
@@ -106,15 +109,15 @@ def test_bad_translation_never_partially_applies(job, rows):
     before = [s.target for s in job.segments]
     reply = translation_response(rows)
     fake = FakeOllama(reply, reply)
-    with pytest.raises(d.DubbingError, match="缺段"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="缺段"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert [s.target for s in job.segments] == before
 
 
 def test_reverse_translation_uses_taiwan_traditional_chinese(job):
     fake = FakeOllama(translation_response([{"id": 1, "text": "售價 100 元。"}, {"id": 2, "text": "按開始。"}]))
-    d.translate_segments(job.segments, "zh", d.Settings(ollama_opener=fake))
+    d.translate_segments(job.segments, "zh", Settings(ollama_opener=fake))
     assert "繁體中文（臺灣用語）" in fake.chat_payloads[-1]["messages"][0]["content"]
 
 
@@ -129,18 +132,18 @@ def test_invalid_translation_retries_once_then_applies_complete_batch(job):
             assert [s.target for s in job.segments] == ["The product costs 100 dollars.", "Press Start."]
         return fake(request, timeout)
 
-    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=opener))
+    d.translate_segments(job.segments, "en", Settings(ollama_opener=opener))
     assert len(fake.chat_payloads) == 2
     assert "segment count" in fake.chat_payloads[1]["messages"][0]["content"]
     assert [s.target for s in job.segments] == ["Complete first", "Complete second"]
 
 
 def test_answer_truncated_detects_length_done_reason():
-    assert d.answer_truncated({"done_reason": "length"}) is True
-    assert d.answer_truncated({"done_reason": "stop"}) is False
-    assert d.answer_truncated({}) is False
-    assert d.answer_truncated([]) is False
-    assert d.answer_truncated(None) is False
+    assert translation.answer_truncated({"done_reason": "length"}) is True
+    assert translation.answer_truncated({"done_reason": "stop"}) is False
+    assert translation.answer_truncated({}) is False
+    assert translation.answer_truncated([]) is False
+    assert translation.answer_truncated(None) is False
 
 
 def test_truncated_translation_retries_even_when_json_parses(job):
@@ -154,7 +157,7 @@ def test_truncated_translation_retries_even_when_json_parses(job):
             assert [s.target for s in job.segments] == ["The product costs 100 dollars.", "Press Start."]
         return fake(request, timeout)
 
-    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=opener))
+    d.translate_segments(job.segments, "en", Settings(ollama_opener=opener))
     assert len(fake.chat_payloads) == 2
     assert "answer truncated" in fake.chat_payloads[1]["messages"][0]["content"]
     assert [s.target for s in job.segments] == ["Whole A", "Whole B"]
@@ -164,8 +167,8 @@ def test_truncated_translation_twice_raises_without_applying(job):
     before = [s.target for s in job.segments]
     cut = chat_reply([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}], done_reason="length")
     fake = FakeOllama(cut, cut)
-    with pytest.raises(d.DubbingError, match="answer truncated"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert [s.target for s in job.segments] == before
 
@@ -179,7 +182,7 @@ def test_truncated_translation_twice_raises_without_applying(job):
     {"done_reason": True},
 ])
 def test_answer_truncated_handles_non_dict_and_non_length_values(response):
-    assert d.answer_truncated(response) is False
+    assert translation.answer_truncated(response) is False
 
 
 def test_truncated_answer_prioritizes_truncation_over_malformed_or_missing_content(job):
@@ -188,8 +191,8 @@ def test_truncated_answer_prioritizes_truncation_over_malformed_or_missing_conte
         {"done_reason": "length"},
         {"message": {"content": '{"segments": ['}, "done_reason": "length"},
     )
-    with pytest.raises(d.DubbingError, match="answer truncated"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert "answer truncated" in fake.chat_payloads[1]["messages"][0]["content"]
     assert [s.target for s in job.segments] == before
@@ -201,8 +204,8 @@ def test_think_fallback_then_truncated_answer_raises_after_two_calls(job):
         (400, "model does not support thinking"),
         chat_reply([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}], done_reason="length"),
     )
-    with pytest.raises(d.DubbingError, match="answer truncated"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert fake.chat_payloads[0]["think"] is False and "think" not in fake.chat_payloads[1]
     assert [s.target for s in job.segments] == before
@@ -214,8 +217,8 @@ def test_repeat_limit_then_truncated_answer_raises_after_two_calls(job):
         (500, "prediction aborted, token repeat limit reached"),
         chat_reply([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}], done_reason="length"),
     )
-    with pytest.raises(d.DubbingError, match="answer truncated"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="answer truncated"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert fake.chat_payloads[1]["options"] == {"temperature": 0.2, "repeat_penalty": 1.1}
     assert [s.target for s in job.segments] == before
@@ -227,8 +230,8 @@ def test_truncated_answer_then_repeat_limit_raises_after_two_calls(job):
         chat_reply([{"id": 1, "text": "Cut A"}, {"id": 2, "text": "Cut B"}], done_reason="length"),
         (500, "prediction aborted, token repeat limit reached"),
     )
-    with pytest.raises(d.DubbingError, match="token repeat limit reached"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="token repeat limit reached"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert "answer truncated" in fake.chat_payloads[1]["messages"][0]["content"]
     assert [s.target for s in job.segments] == before
@@ -243,7 +246,7 @@ def test_truncated_retry_does_not_leak_prompt_to_next_batch():
         chat_reply(batch1, done_reason="stop"),
         chat_reply(batch2, done_reason="stop"),
     )
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 3
     assert "answer truncated" in fake.chat_payloads[1]["messages"][0]["content"]
     assert "answer truncated" not in fake.chat_payloads[2]["messages"][0]["content"]
@@ -253,8 +256,8 @@ def test_truncated_retry_does_not_leak_prompt_to_next_batch():
 def test_invalid_translation_stops_after_two_calls(job):
     empty = translation_response([])
     fake = FakeOllama(empty, empty)
-    with pytest.raises(d.DubbingError, match="已重試一次"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="已重試一次"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
 
 
@@ -263,27 +266,27 @@ def test_unsupported_thinking_falls_back_without_disabling_validation(job):
         (400, "model does not support thinking"),
         translation_response([{"id": 1, "text": "First"}, {"id": 2, "text": "Second"}]),
     )
-    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert fake.chat_payloads[0]["think"] is False and "think" not in fake.chat_payloads[1]
     assert fake.chat_payloads[0]["format"] == fake.chat_payloads[1]["format"]
     assert [s.target for s in job.segments] == ["First", "Second"]
 
 
 def ollama_error(message, code, *, with_cause=True):
-    error = d.DubbingError(message)
+    error = DubbingError(message)
     if with_cause:
-        error.__cause__ = d.urllib.error.HTTPError("http://localhost:11434/api/chat", code, "err", None, None)
+        error.__cause__ = urllib.error.HTTPError("http://localhost:11434/api/chat", code, "err", None, None)
     return error
 
 
 def test_classify_ollama_error_detects_think_and_repeat():
-    assert d.classify_ollama_error(ollama_error("HTTP 400: model does not support thinking", 400)) == "think_unsupported"
-    assert d.classify_ollama_error(ollama_error("HTTP 500: prediction aborted, Token Repeat Limit Reached", 500)) == "repeat_limit"
-    assert d.classify_ollama_error(ollama_error("HTTP 500: think failed", 500)) is None
-    assert d.classify_ollama_error(ollama_error("HTTP 400: repeat limit", 400)) is None
-    assert d.classify_ollama_error(ollama_error("model does not support thinking", 400, with_cause=False)) is None
-    assert d.classify_ollama_error(ollama_error("token repeat limit reached", 500, with_cause=False)) is None
-    assert d.classify_ollama_error(ollama_error("HTTP 404: think not found", 404)) is None
+    assert translation.classify_ollama_error(ollama_error("HTTP 400: model does not support thinking", 400)) == "think_unsupported"
+    assert translation.classify_ollama_error(ollama_error("HTTP 500: prediction aborted, Token Repeat Limit Reached", 500)) == "repeat_limit"
+    assert translation.classify_ollama_error(ollama_error("HTTP 500: think failed", 500)) is None
+    assert translation.classify_ollama_error(ollama_error("HTTP 400: repeat limit", 400)) is None
+    assert translation.classify_ollama_error(ollama_error("model does not support thinking", 400, with_cause=False)) is None
+    assert translation.classify_ollama_error(ollama_error("token repeat limit reached", 500, with_cause=False)) is None
+    assert translation.classify_ollama_error(ollama_error("HTTP 404: think not found", 404)) is None
 
 
 def test_repeat_limit_retries_batch_once_with_repeat_penalty(job):
@@ -291,7 +294,7 @@ def test_repeat_limit_retries_batch_once_with_repeat_penalty(job):
         (500, "prediction aborted, token repeat limit reached"),
         translation_response([{"id": 1, "text": "First"}, {"id": 2, "text": "Second"}]),
     )
-    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert [s.target for s in job.segments] == ["First", "Second"]
     assert fake.chat_payloads[0]["options"] == {"temperature": 0}
@@ -303,26 +306,26 @@ def test_repeat_limit_twice_raises_without_applying(job):
     before = [s.target for s in job.segments]
     repeat = (500, "token repeat limit reached")
     fake = FakeOllama(repeat, repeat)
-    with pytest.raises(d.DubbingError):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert [s.target for s in job.segments] == before
 
 
 @pytest.mark.parametrize(("raised", "expected"), [
-    (lambda: d.urllib.error.HTTPError("http://localhost:11434/api/chat", 400, "Bad Request", {}, io.BytesIO(b'{"error":"MODEL DOES NOT SUPPORT THINKING"}')), "think_unsupported"),
-    (lambda: d.urllib.error.HTTPError("http://localhost:11434/api/chat", 500, "Server Error", {}, io.BytesIO(b'{"error":"prediction aborted, token repeat limit reached"}')), "repeat_limit"),
-    (lambda: d.urllib.error.HTTPError("http://localhost:11434/api/chat", 500, "Server Error", {}, io.BytesIO(b'{"error":"repeat limit"}')), None),
-    (lambda: d.urllib.error.URLError("token repeat limit reached"), None),
+    (lambda: urllib.error.HTTPError("http://localhost:11434/api/chat", 400, "Bad Request", {}, io.BytesIO(b'{"error":"MODEL DOES NOT SUPPORT THINKING"}')), "think_unsupported"),
+    (lambda: urllib.error.HTTPError("http://localhost:11434/api/chat", 500, "Server Error", {}, io.BytesIO(b'{"error":"prediction aborted, token repeat limit reached"}')), "repeat_limit"),
+    (lambda: urllib.error.HTTPError("http://localhost:11434/api/chat", 500, "Server Error", {}, io.BytesIO(b'{"error":"repeat limit"}')), None),
+    (lambda: urllib.error.URLError("token repeat limit reached"), None),
 ])
 def test_classify_ollama_error_with_real_ollama_request_errors(monkeypatch, raised, expected):
     def urlopen(*args, **kwargs):
         raise raised()
 
-    monkeypatch.setattr(d.urllib.request, "urlopen", urlopen)
-    with pytest.raises(d.DubbingError) as exc_info:
-        d.ollama_request(d.Settings(), "/api/chat", {"model": "test"})
-    assert d.classify_ollama_error(exc_info.value) == expected
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    with pytest.raises(DubbingError) as exc_info:
+        translation.ollama_request(Settings(), "/api/chat", {"model": "test"})
+    assert translation.classify_ollama_error(exc_info.value) == expected
 
 
 def test_think_fallback_then_repeat_limit_raises_after_two_calls(job):
@@ -331,8 +334,8 @@ def test_think_fallback_then_repeat_limit_raises_after_two_calls(job):
         (400, "model does not support thinking"),
         (500, "prediction aborted, token repeat limit reached"),
     )
-    with pytest.raises(d.DubbingError, match="token repeat limit reached"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="token repeat limit reached"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert fake.chat_payloads[0]["think"] is False and "think" not in fake.chat_payloads[1]
     assert fake.chat_payloads[1]["options"] == {"temperature": 0}
@@ -342,8 +345,8 @@ def test_think_fallback_then_repeat_limit_raises_after_two_calls(job):
 def test_unrelated_ollama_error_does_not_retry_translation(job):
     before = [s.target for s in job.segments]
     fake = FakeOllama((500, "model runner stopped"))
-    with pytest.raises(d.DubbingError, match="model runner stopped"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    with pytest.raises(DubbingError, match="model runner stopped"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 1
     assert [s.target for s in job.segments] == before
 
@@ -358,7 +361,7 @@ def test_repeat_limit_retry_does_not_leak_to_next_batch_or_mutate_shared_options
         translation_response(batch1),
         translation_response(batch2),
     )
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 3
     assert fake.chat_payloads[1]["think"] is False
     assert fake.chat_payloads[1]["format"] == fake.chat_payloads[0]["format"]
@@ -374,14 +377,14 @@ def test_max_text_chars_boundary_in_translation_and_edits(job):
     over_limit = "a" * (d.MAX_TEXT_CHARS + 1)
 
     fake = FakeOllama(translation_response([{"id": 1, "text": at_limit}, {"id": 2, "text": "ok"}]))
-    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     schema_text = fake.chat_payloads[-1]["format"]["properties"]["segments"]["items"]["properties"]["text"]
     assert schema_text["maxLength"] == d.MAX_TEXT_CHARS
     assert job.segments[0].target == at_limit
 
     over_reply = translation_response([{"id": 1, "text": over_limit}, {"id": 2, "text": "ok"}])
-    with pytest.raises(d.DubbingError, match="excessive text"):
-        d.translate_segments(job.segments, "en", d.Settings(ollama_opener=FakeOllama(over_reply, over_reply)))
+    with pytest.raises(DubbingError, match="excessive text"):
+        d.translate_segments(job.segments, "en", Settings(ollama_opener=FakeOllama(over_reply, over_reply)))
     assert job.segments[0].target == at_limit
 
     d.apply_edits(job, [["1", "", at_limit, at_limit], ["2", "", "第二句", "second"]])
@@ -391,7 +394,7 @@ def test_max_text_chars_boundary_in_translation_and_edits(job):
         [["1", "", over_limit, "ok"], ["2", "", "第二句", "second"]],
         [["1", "", "ok", over_limit], ["2", "", "第二句", "second"]],
     ):
-        with pytest.raises(d.DubbingError, match=f"原文及譯文各限 {d.MAX_TEXT_CHARS} 字"):
+        with pytest.raises(DubbingError, match=f"原文及譯文各限 {d.MAX_TEXT_CHARS} 字"):
             d.apply_edits(job, bad_rows)
         assert job.segments[0].source == at_limit and job.segments[0].target == at_limit
 
@@ -401,7 +404,7 @@ def test_translation_batches_keep_global_ids():
     batch1 = [{"id": n, "text": f"translated {n}"} for n in range(1, 13)]
     batch2 = [{"id": n, "text": f"translated {n}"} for n in range(13, 15)]
     fake = FakeOllama(translation_response(batch1), translation_response(batch2))
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     calls = [[r["id"] for r in json.loads(p["messages"][1]["content"])] for p in fake.chat_payloads]
     assert calls == [list(range(1, 13)), [13, 14]]
     assert segments[-1].target == "translated 14"
@@ -412,7 +415,7 @@ def test_shortening_uses_measured_duration_and_preserves_source_context(job, lan
     segment = job.segments[0]
     fake = FakeOllama(translation_response([{"id": 1, "text": "100"}]))
     previous = segment.target
-    d.translate_segments([segment], language, d.Settings(ollama_opener=fake), timing={
+    d.translate_segments([segment], language, Settings(ollama_opener=fake), timing={
         1: {"seconds": 1, "previous_text": previous, "previous_seconds": 3},
     })
     payload = fake.chat_payloads[-1]
@@ -429,14 +432,14 @@ def test_shortening_uses_measured_duration_and_preserves_source_context(job, lan
     [d.Segment(1, 0, 2, "one"), d.Segment(2, 1, 3, "two")], [d.Segment(2, 0, 1, "wrong")],
     [d.Segment(1, 0, 5, "long")], [d.Segment(1, 0, 1, " ")]])
 def test_invalid_transcripts_are_rejected(segments):
-    with pytest.raises(d.DubbingError):
+    with pytest.raises(DubbingError):
         d.validate_segments(segments, 4)
 
 
 def test_edits_are_validated_before_changing_job(job):
     rows = [["1", "display only", "修正原文", "New translation"], ["2", "display only", " ", "second"]]
     original = job.segments[0].source
-    with pytest.raises(d.DubbingError):
+    with pytest.raises(DubbingError):
         d.apply_edits(job, rows)
     assert job.segments[0].source == original
     rows[1][2] = "第二句"
@@ -447,13 +450,13 @@ def test_edits_are_validated_before_changing_job(job):
 
 
 def test_reordered_edits_are_rejected(job):
-    with pytest.raises(d.DubbingError, match="重排"):
+    with pytest.raises(DubbingError, match="重排"):
         d.apply_edits(job, [["2", "", "second", "two"], ["1", "", "first", "one"]])
 
 
 def test_assembly_places_all_speech_and_pads_silence(job, tmp_path):
     clips = [make_wav(tmp_path / "a.wav", 1), make_wav(tmp_path / "b.wav", 0.5)]
-    output, ends = d.assemble_audio(job, clips, tmp_path, d.Settings())
+    output, ends = d.assemble_audio(job, clips, tmp_path, Settings())
     assert ends == [1.5, 3]
     with wave.open(str(output), "rb") as audio:
         assert audio.getnframes() == 4 * d.SAMPLE_RATE
@@ -467,8 +470,8 @@ def test_assembly_places_all_speech_and_pads_silence(job, tmp_path):
 
 def test_large_overflow_reports_all_segments_without_cutting(job, tmp_path):
     clips = [make_wav(tmp_path / "a.wav", 2.8), make_wav(tmp_path / "b.wav", 2)]
-    with pytest.raises(d.DubbingError) as error:
-        d.assemble_audio(job, clips, tmp_path, d.Settings())
+    with pytest.raises(DubbingError) as error:
+        d.assemble_audio(job, clips, tmp_path, Settings())
     assert "第 1 段" in str(error.value) and "第 2 段" in str(error.value)
     assert not (tmp_path / "dubbed.wav").exists()
     assert d.wav_info(clips[0]) == round(2.8 * d.SAMPLE_RATE)
@@ -483,7 +486,7 @@ def test_small_overflow_speeds_up_only_when_needed(monkeypatch, job, tmp_path):
         make_wav(Path(command[-1]), 1.99)
 
     monkeypatch.setattr(d, "run_command", run)
-    _, ends = d.assemble_audio(job, clips, tmp_path, d.Settings())
+    _, ends = d.assemble_audio(job, clips, tmp_path, Settings())
     assert len(calls) == 1
     speed = float(calls[0][calls[0].index("-af") + 1].split("=")[1])
     assert 1 < speed <= 1.2
@@ -492,7 +495,7 @@ def test_small_overflow_speeds_up_only_when_needed(monkeypatch, job, tmp_path):
 
 def test_silent_or_empty_tts_is_rejected(tmp_path):
     for seconds in [0, 1]:
-        with pytest.raises(d.DubbingError, match="靜音"):
+        with pytest.raises(DubbingError, match="靜音"):
             d.wav_info(make_wav(tmp_path / "silent.wav", seconds, amplitude=0))
 
 
@@ -516,38 +519,38 @@ def test_video_validation_rejects_missing_audio_and_invalid_duration(monkeypatch
     video = tmp_path / "input.mp4"
     video.write_bytes(b"data")
     monkeypatch.setattr(d, "run_command", lambda *a, **k: json.dumps(metadata))
-    with pytest.raises(d.DubbingError):
-        d.probe_video(video, d.Settings())
+    with pytest.raises(DubbingError):
+        d.probe_video(video, Settings())
 
 
 def test_command_errors_and_timeout_are_actionable(monkeypatch):
     monkeypatch.setattr(d.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired(["ffmpeg"], 10)))
-    with pytest.raises(d.DubbingError, match="超過 10 秒"):
+    with pytest.raises(DubbingError, match="超過 10 秒"):
         d.run_command(["ffmpeg"], timeout=10)
     monkeypatch.setattr(d.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=1, stderr="bad file", stdout="")))
-    with pytest.raises(d.DubbingError, match="bad file"):
+    with pytest.raises(DubbingError, match="bad file"):
         d.run_command(["ffmpeg"])
 
 
 def test_ollama_connection_failure_is_not_silently_ignored(monkeypatch):
-    monkeypatch.setattr(d.urllib.request, "urlopen", Mock(side_effect=OSError("connection refused")))
-    with pytest.raises(d.DubbingError, match="connection refused"):
-        d.ollama_request(d.Settings(), "/api/tags")
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(side_effect=OSError("connection refused")))
+    with pytest.raises(DubbingError, match="connection refused"):
+        translation.ollama_request(Settings(), "/api/tags")
 
 
 def test_ollama_http_error_preserves_server_detail(monkeypatch):
-    error = d.urllib.error.HTTPError("http://localhost:11434/api/chat", 404, "Not Found", None,
+    error = urllib.error.HTTPError("http://localhost:11434/api/chat", 404, "Not Found", None,
                                    io.BytesIO(b'{"error":"model gemma4:latest not found"}'))
-    monkeypatch.setattr(d.urllib.request, "urlopen", Mock(side_effect=error))
-    with pytest.raises(d.DubbingError, match="HTTP 404.*gemma4:latest not found"):
-        d.ollama_request(d.Settings(), "/api/chat", {"model": "gemma4:latest"})
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(side_effect=error))
+    with pytest.raises(DubbingError, match="HTTP 404.*gemma4:latest not found"):
+        translation.ollama_request(Settings(), "/api/chat", {"model": "gemma4:latest"})
 
 
 def test_prepare_stages_original_and_saves_both_languages(monkeypatch, tmp_path):
     original = tmp_path / "user's demo.MOV"
     original.write_bytes(b"never overwrite me")
     fake = FakeOllama(translation_response([{"id": 1, "text": "Hello"}]))
-    settings = replace(d.Settings(), output_root=tmp_path / "jobs", ollama_opener=fake)
+    settings = replace(Settings(), output_root=tmp_path / "jobs", ollama_opener=fake)
     monkeypatch.setattr(d, "probe_video", lambda *args: 4)
 
     def run(command, **kwargs):
@@ -568,7 +571,7 @@ def test_render_outputs_and_keeps_original_untouched(monkeypatch, job, tmp_path,
     model = tmp_path / "model"
     model.mkdir()
     (model / "cosyvoice3.yaml").touch()
-    settings = replace(d.Settings(), cosyvoice_model=model)
+    settings = replace(Settings(), cosyvoice_model=model)
     before = job.video.read_bytes()
     commands = []
 
@@ -601,7 +604,7 @@ def test_render_shortens_only_overflow_and_limits_retries(monkeypatch, job, tmp_
     (model / "cosyvoice3.yaml").touch()
     reply = translation_response([{"id": 1, "text": "Price: $100."}])
     fake = FakeOllama(*[reply] * (len(durations) - 1))
-    settings = replace(d.Settings(), cosyvoice_model=model, ollama_opener=fake)
+    settings = replace(Settings(), cosyvoice_model=model, ollama_opener=fake)
     job.save()
     before = copy.deepcopy(job.segments)
     saved = (job.folder / "job.json").read_bytes()
@@ -652,7 +655,7 @@ def test_shorten_timing_is_written_by_main_program_only(monkeypatch, job, tmp_pa
     (model / "cosyvoice3.yaml").touch()
     reply = translation_response([{"id": 1, "text": "Price: $100."}])
     fake = FakeOllama(*[reply] * (len(durations) - 1))
-    settings = replace(d.Settings(), cosyvoice_model=model, ollama_opener=fake)
+    settings = replace(Settings(), cosyvoice_model=model, ollama_opener=fake)
     requests = []
 
     def run(command, **kwargs):
@@ -691,7 +694,7 @@ def test_failed_automatic_fitting_never_changes_user_translations(monkeypatch, j
         fake = FakeOllama(empty, empty)
     else:
         fake = FakeOllama(translation_response([{"id": 1, "text": "Price: $100."}]))
-    settings = replace(d.Settings(), cosyvoice_model=model, ollama_opener=fake)
+    settings = replace(Settings(), cosyvoice_model=model, ollama_opener=fake)
     job.save()
     before = copy.deepcopy(job.segments)
     saved = (job.folder / "job.json").read_bytes()
@@ -703,17 +706,17 @@ def test_failed_automatic_fitting_never_changes_user_translations(monkeypatch, j
             request = json.loads(path.read_text())
             calls.append(request)
             if len(calls) == 2 and failure == "speech":
-                raise d.DubbingError("speech failed")
+                raise DubbingError("speech failed")
             for segment in request["segments"]:
                 make_wav(path.parent / f"speech-{segment['id']}.wav",
                          3 if segment["id"] == 1 and len(calls) == 1 else 0.6)
         elif command[-1].endswith(".wav"):
             make_wav(Path(command[-1]), 3)
         else:
-            raise d.DubbingError("mux failed")
+            raise DubbingError("mux failed")
 
     monkeypatch.setattr(d, "run_command", run)
-    with pytest.raises(d.DubbingError):
+    with pytest.raises(DubbingError):
         d.render_job(job, None, settings)
     assert job.segments == before
     assert (job.folder / "job.json").read_bytes() == saved
@@ -723,7 +726,7 @@ def test_failed_automatic_fitting_never_changes_user_translations(monkeypatch, j
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg and ffprobe required")
 @pytest.mark.parametrize("needs_shortening", [False, True])
 def test_real_ffmpeg_timing_and_browser_compatible_mux(tmp_path, monkeypatch, needs_shortening, fake_cosyvoice_session):
-    settings = d.Settings()
+    settings = Settings()
     video = tmp_path / "original.mp4"
     d.run_command([settings.ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=4",
                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(video)])
@@ -772,15 +775,15 @@ def test_real_ffmpeg_timing_and_browser_compatible_mux(tmp_path, monkeypatch, ne
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg and ffprobe required")
 def test_real_corrupt_and_audio_free_videos_are_rejected(tmp_path):
-    settings = d.Settings()
+    settings = Settings()
     corrupt = tmp_path / "corrupt.mp4"
     corrupt.write_bytes(b"not a real movie")
-    with pytest.raises(d.DubbingError, match="執行失敗"):
+    with pytest.raises(DubbingError, match="執行失敗"):
         d.probe_video(corrupt, settings)
     silent = tmp_path / "no-audio.mp4"
     d.run_command([settings.ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "color=s=160x120:d=1",
                    "-an", "-c:v", "libx264", str(silent)])
-    with pytest.raises(d.DubbingError, match="聲音軌"):
+    with pytest.raises(DubbingError, match="聲音軌"):
         d.probe_video(silent, settings)
 
 
@@ -792,18 +795,18 @@ def http_segments():
 
 
 def test_translation_payload_modes_differ_only_in_mode_parameters():
-    settings, schema = d.Settings(), {"type": "object"}
-    file_mode = d.translation_payload(settings, "sys", "user", keep_alive=0, schema=schema)
-    live_mode = d.translation_payload(settings, "sys", "user", keep_alive="3m", schema=schema,
+    settings, schema = Settings(), {"type": "object"}
+    file_mode = translation.translation_payload(settings, "sys", "user", keep_alive=0, schema=schema)
+    live_mode = translation.translation_payload(settings, "sys", "user", keep_alive="3m", schema=schema,
                                       num_ctx=2048, num_predict=256)
     assert file_mode["keep_alive"] == 0 and live_mode["keep_alive"] == "3m"
     assert live_mode["options"] == {"temperature": 0, "num_ctx": 2048, "num_predict": 256}
     assert file_mode["options"] == {"temperature": 0}
     assert {**live_mode, "keep_alive": 0, "options": {"temperature": 0}} == file_mode
     assert file_mode["think"] is False
-    assert "think" not in d.translation_payload(settings, "sys", "user", keep_alive=0, disable_thinking=False)
+    assert "think" not in translation.translation_payload(settings, "sys", "user", keep_alive=0, disable_thinking=False)
     before = dict(d.REPEAT_RETRY_OPTIONS)
-    retry = d.translation_payload(settings, "sys", "user", keep_alive=0, extra_options=d.REPEAT_RETRY_OPTIONS)
+    retry = translation.translation_payload(settings, "sys", "user", keep_alive=0, extra_options=d.REPEAT_RETRY_OPTIONS)
     assert retry["options"] == {"temperature": 0.2, "repeat_penalty": 1.1}
     assert d.REPEAT_RETRY_OPTIONS == before
     assert "format" not in retry
@@ -813,7 +816,7 @@ def test_file_mode_think_400_over_http_disables_think_and_applies():
     fake = FakeOllama((400, "model does not support thinking"),
                       {"message": {"content": json.dumps({"segments": GOOD_ROWS})}})
     segments = http_segments()
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     assert len(fake.chat_payloads) == 2
     assert "think" not in fake.chat_payloads[1]
     assert [s.target for s in segments] == ["One", "Two"]
@@ -823,7 +826,7 @@ def test_file_mode_repeat_500_over_http_retries_with_repeat_options():
     fake = FakeOllama((500, "prediction aborted, token repeat limit reached"),
                       {"message": {"content": json.dumps({"segments": GOOD_ROWS})}})
     segments = http_segments()
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     assert fake.chat_payloads[1]["options"] == {"temperature": 0.2, "repeat_penalty": 1.1}
     assert [s.target for s in segments] == ["One", "Two"]
 
@@ -834,20 +837,20 @@ def test_file_mode_truncated_over_http_retries_and_never_applies_cut_answer():
     good = {"message": {"content": json.dumps({"segments": GOOD_ROWS})}, "done_reason": "stop"}
     fake = FakeOllama(cut, good)
     segments = http_segments()
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     assert [s.target for s in segments] == ["One", "Two"]
     assert "answer truncated" in fake.chat_payloads[1]["messages"][0]["content"]
 
     segments = http_segments()
-    with pytest.raises(d.DubbingError, match="answer truncated"):
-        d.translate_segments(segments, "en", d.Settings(ollama_opener=FakeOllama(cut, cut)))
+    with pytest.raises(DubbingError, match="answer truncated"):
+        d.translate_segments(segments, "en", Settings(ollama_opener=FakeOllama(cut, cut)))
     assert [s.target for s in segments] == ["", ""]
 
 
 def test_default_settings_use_urllib_urlopen(monkeypatch):
     seen = Mock(return_value=io.BytesIO(b"{}"))
-    monkeypatch.setattr(d.urllib.request, "urlopen", seen)
-    assert d.ollama_request(d.Settings(), "/api/tags") == {}
+    monkeypatch.setattr(urllib.request, "urlopen", seen)
+    assert translation.ollama_request(Settings(), "/api/tags") == {}
     seen.assert_called_once()
 
 
@@ -860,21 +863,21 @@ def test_settings_opener_ignored_by_eq_hash_repr_and_kept_by_replace():
 
     opener_a = FakeOllama()
     opener_b = UnhashableOpener()
-    base = d.Settings()
-    with_a = d.Settings(ollama_opener=opener_a)
-    with_b = d.Settings(ollama_opener=opener_b)
+    base = Settings()
+    with_a = Settings(ollama_opener=opener_a)
+    with_b = Settings(ollama_opener=opener_b)
     assert with_a == base == with_b
     assert hash(with_a) == hash(base) == hash(with_b)
     assert "ollama_opener" not in repr(with_a)
     updated = replace(with_a, ollama_model="custom:1b")
     assert updated.ollama_opener is opener_a
     assert updated.ollama_model == "custom:1b"
-    assert d.Settings.from_env().ollama_opener is None
+    assert Settings.from_env().ollama_opener is None
 
 
 def test_translation_payload_returns_fresh_dicts_and_preserves_mode_options():
-    settings = d.Settings(ollama_model="custom:7b")
-    first = d.translation_payload(
+    settings = Settings(ollama_model="custom:7b")
+    first = translation.translation_payload(
         settings, "sys", "user", keep_alive="3m", num_ctx=4096, num_predict=128,
         extra_options=d.REPEAT_RETRY_OPTIONS,
     )
@@ -884,36 +887,36 @@ def test_translation_payload_returns_fresh_dicts_and_preserves_mode_options():
 
     first["options"]["temperature"] = 99
     first["messages"].append({"role": "assistant", "content": "mutated"})
-    second = d.translation_payload(settings, "sys", "user", keep_alive=0, num_ctx=0, num_predict=0)
+    second = translation.translation_payload(settings, "sys", "user", keep_alive=0, num_ctx=0, num_predict=0)
     assert second["options"] == {"temperature": 0, "num_ctx": 0, "num_predict": 0}
     assert len(second["messages"]) == 2
 
     with pytest.raises(TypeError):
-        d.translation_payload(settings, "sys", "user", 0)
+        translation.translation_payload(settings, "sys", "user", 0)
 
 
 def test_ollama_request_validates_url_before_opener_and_wraps_opener_errors():
     fake = FakeOllama({"models": []})
-    with pytest.raises(d.DubbingError, match="HTTP"):
-        d.ollama_request(d.Settings(ollama_url="ftp://localhost:11434", ollama_opener=fake), "/api/tags")
+    with pytest.raises(DubbingError, match="HTTP"):
+        translation.ollama_request(Settings(ollama_url="ftp://localhost:11434", ollama_opener=fake), "/api/tags")
     assert fake.calls == []
 
     def fail(request, timeout=None):
-        raise d.urllib.error.URLError("connection reset")
+        raise urllib.error.URLError("connection reset")
 
-    with pytest.raises(d.DubbingError, match="connection reset"):
-        d.ollama_request(d.Settings(ollama_opener=fail), "/api/tags")
+    with pytest.raises(DubbingError, match="connection reset"):
+        translation.ollama_request(Settings(ollama_opener=fail), "/api/tags")
 
 
 def test_fake_ollama_handles_ps_filters_chat_payloads_and_rejects_extra_calls():
     fake = FakeOllama({"models": [{"name": "m"}]})
-    settings = d.Settings(ollama_opener=fake)
-    assert d.ollama_request(settings, "/api/ps", timeout=5) == {"models": []}
-    assert d.ollama_request(settings, "/api/tags", timeout=7) == {"models": [{"name": "m"}]}
+    settings = Settings(ollama_opener=fake)
+    assert translation.ollama_request(settings, "/api/ps", timeout=5) == {"models": []}
+    assert translation.ollama_request(settings, "/api/tags", timeout=7) == {"models": [{"name": "m"}]}
     assert fake.calls == [("/api/ps", None, 5), ("/api/tags", None, 7)]
     assert fake.chat_payloads == []
     with pytest.raises(AssertionError, match="unexpected Ollama call"):
-        d.ollama_request(settings, "/api/chat", {"model": "m"})
+        translation.ollama_request(settings, "/api/chat", {"model": "m"})
 
 
 def test_file_mode_think_400_resets_for_next_batch_over_http():
@@ -925,7 +928,7 @@ def test_file_mode_think_400_resets_for_next_batch_over_http():
         {"message": {"content": json.dumps({"segments": batch1})}},
         {"message": {"content": json.dumps({"segments": batch2})}},
     )
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     payloads = fake.chat_payloads
     assert len(payloads) == 3
     assert payloads[0]["think"] is False
@@ -937,14 +940,14 @@ def test_file_mode_think_400_resets_for_next_batch_over_http():
 def test_default_settings_are_refused_before_reaching_real_urlopen(job):
     before = [s.target for s in job.segments]
     with pytest.raises(AssertionError, match="real urllib.request.urlopen"):
-        d.translate_segments(job.segments, "en", d.Settings())
+        d.translate_segments(job.segments, "en", Settings())
     assert [s.target for s in job.segments] == before
 
 
 def test_file_mode_translation_posts_chat_to_configured_url_and_wraps_http_error(job):
     fake = FakeOllama((500, "model runner stopped"))
-    settings = d.Settings(ollama_url="http://ollama.test:1234", ollama_opener=fake)
-    with pytest.raises(d.DubbingError, match=r"Ollama HTTP 500（http://ollama\.test:1234）.*model runner stopped"):
+    settings = Settings(ollama_url="http://ollama.test:1234", ollama_opener=fake)
+    with pytest.raises(DubbingError, match=r"Ollama HTTP 500（http://ollama\.test:1234）.*model runner stopped"):
         d.translate_segments(job.segments, "en", settings)
     assert [path for path, _, _ in fake.calls] == ["/api/chat"]
 
@@ -954,7 +957,7 @@ def test_retry_after_invalid_reply_sends_same_batch_rows_both_times(job):
         translation_response([{"id": 1, "text": "only one"}]),
         translation_response([{"id": 1, "text": "A"}, {"id": 2, "text": "B"}]),
     )
-    d.translate_segments(job.segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(job.segments, "en", Settings(ollama_opener=fake))
     first, second = fake.chat_payloads
     assert first["messages"][1] == second["messages"][1]
     assert first["messages"][0]["content"] != second["messages"][0]["content"]

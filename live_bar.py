@@ -17,8 +17,10 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from dubbing import (MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, DubbingError, Settings, TranslationAttempt,
-                     load_whisper, ollama_request, request_translation)
+from dubbing import (MAX_TEXT_CHARS, REPEAT_RETRY_OPTIONS, TranslationAttempt,
+                     load_whisper, request_translation)
+from dubbing_common import DubbingError, Settings
+from translation import ollama_request
 
 ASSETS = Path(__file__).resolve().parent / "live"
 PROTOCOL = json.loads((ASSETS / "protocol.json").read_text(encoding="utf-8"))
