@@ -14,6 +14,7 @@ import pytest
 import cosyvoice_protocol as protocol
 import cosyvoice_worker
 import dubbing
+from dubbing_common import DubbingError, Settings
 
 FAKE_MODULES = {
     "torch.py": '''__version__ = "fake"
@@ -63,7 +64,7 @@ def fake_cosyvoice_root(tmp_path, monkeypatch):
 
 
 def make_session(tmp_path, fake_root):
-    settings = replace(dubbing.Settings(), cosyvoice_python=sys.executable,
+    settings = replace(Settings(), cosyvoice_python=sys.executable,
                        cosyvoice_root=fake_root, cosyvoice_model=tmp_path)
     return dubbing.CosyVoiceSession(settings, tmp_path, timeout=30)
 
@@ -93,7 +94,7 @@ def test_real_worker_serves_requests_with_protocol_files(tmp_path, fake_cosyvoic
 
 def test_real_worker_failure_is_reported_by_session(tmp_path, fake_cosyvoice_root):
     session = make_session(tmp_path, fake_cosyvoice_root)
-    with pytest.raises(dubbing.DubbingError, match="fake failure"), session as voice:
+    with pytest.raises(DubbingError, match="fake failure"), session as voice:
         voice.synthesize(write_request(tmp_path / "a", target="FAIL"))
     assert session.process.poll() is not None
     assert not session.reader.is_alive()
@@ -191,7 +192,7 @@ def test_timed_phase_records_success_error_and_none_path(tmp_path, capsys):
 
 def test_real_worker_rejects_mismatched_reference_in_same_session(tmp_path, fake_cosyvoice_root):
     session = make_session(tmp_path, fake_cosyvoice_root)
-    with pytest.raises(dubbing.DubbingError, match="same reference voice"), session as voice:
+    with pytest.raises(DubbingError, match="same reference voice"), session as voice:
         voice.synthesize(write_request(tmp_path / "a", reference="ref-a.wav"))
         voice.synthesize(write_request(tmp_path / "b", reference="ref-b.wav"))
     assert session.process.poll() is not None
@@ -236,7 +237,7 @@ def test_real_worker_startup_error_is_reported_by_session(tmp_path, fake_cosyvoi
         encoding="utf-8",
     )
     session = make_session(tmp_path, fake_cosyvoice_root)
-    with pytest.raises(dubbing.DubbingError, match="model dir corrupt"), session as voice:
+    with pytest.raises(DubbingError, match="model dir corrupt"), session as voice:
         voice.synthesize(write_request(tmp_path / "a"))
     assert session.process.poll() is not None
     assert not session.reader.is_alive()

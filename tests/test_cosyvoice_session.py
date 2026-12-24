@@ -6,6 +6,7 @@ import pytest
 
 import cosyvoice_protocol
 import dubbing
+from dubbing_common import DubbingError, Settings
 
 
 @pytest.fixture
@@ -36,7 +37,7 @@ for line in sys.stdin:
     reply(status="done", request="wrong-request" if mode == "mismatch" else path)
 ''')
     monkeypatch.setattr(dubbing, "ROOT", tmp_path)
-    settings = replace(dubbing.Settings(), cosyvoice_python=sys.executable)
+    settings = replace(Settings(), cosyvoice_python=sys.executable)
     return dubbing.CosyVoiceSession(settings, tmp_path, timeout=1)
 
 
@@ -59,7 +60,7 @@ def test_multiple_requests_share_one_process_and_close_cleanly(session, tmp_path
 def test_failed_requests_stop_process_and_reader(session, tmp_path, mode):
     request = tmp_path / "request.json"
     request.write_text(json.dumps({"mode": mode}))
-    with pytest.raises(dubbing.DubbingError), session as voice:
+    with pytest.raises(DubbingError), session as voice:
         voice.synthesize(request)
     assert session.process.poll() is not None
     assert not session.reader.is_alive()
@@ -68,6 +69,6 @@ def test_failed_requests_stop_process_and_reader(session, tmp_path, mode):
 
 def test_failed_process_start_closes_log(session):
     session.settings = replace(session.settings, cosyvoice_python="/missing/python")
-    with pytest.raises(dubbing.DubbingError, match="無法啟動"), session:
+    with pytest.raises(DubbingError, match="無法啟動"), session:
         pass
     assert session.log.closed

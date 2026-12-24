@@ -1,12 +1,17 @@
 import json
+import os
+import subprocess
+import sys
 import urllib.request
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 import dubbing as d
 import live_bar as live
+from dubbing_common import DubbingError, Settings
 from fake_ollama import FakeOllama
 
 THINK = (400, "model does not support thinking")
@@ -28,14 +33,14 @@ def request(fake, **options):
     options.setdefault("on_repeat_limit", lambda attempt: attempt)
     parse = options.pop("parse", json.loads)
     return d.request_translation(
-        d.Settings(ollama_opener=fake), "user", d.TranslationAttempt("system", parse),
+        Settings(ollama_opener=fake), "user", d.TranslationAttempt("system", parse),
         keep_alive=0, invalid_message="bad answer ({reason})", **options)
 
 
 def test_think_fallback_uses_the_only_retry_without_callback():
     fake = FakeOllama(THINK, REPEAT)
     on_repeat_limit = Mock()
-    with pytest.raises(d.DubbingError, match="token repeat limit reached"):
+    with pytest.raises(DubbingError, match="token repeat limit reached"):
         request(fake, on_repeat_limit=on_repeat_limit)
     assert len(fake.chat_payloads) == 2
     on_repeat_limit.assert_not_called()
@@ -52,12 +57,12 @@ def test_think_fallback_is_free_with_callback():
 
 def test_think_error_after_think_is_off_is_raised():
     fake = FakeOllama(THINK, THINK)
-    with pytest.raises(d.DubbingError, match="does not support thinking"):
+    with pytest.raises(DubbingError, match="does not support thinking"):
         request(fake, on_think_unsupported=Mock())
     assert len(fake.chat_payloads) == 2
 
     fake = FakeOllama(THINK)
-    with pytest.raises(d.DubbingError, match="does not support thinking"):
+    with pytest.raises(DubbingError, match="does not support thinking"):
         request(fake, on_think_unsupported=Mock(), disable_thinking=False)
     assert len(fake.chat_payloads) == 1
 
@@ -65,7 +70,7 @@ def test_think_error_after_think_is_off_is_raised():
 def test_truncated_answer_is_reported_before_parsing():
     fake = FakeOllama(reply('{"ok": 1}', done_reason="length"))
     parse = Mock()
-    with pytest.raises(d.DubbingError, match=r"bad answer \(answer truncated\)"):
+    with pytest.raises(DubbingError, match=r"bad answer \(answer truncated\)"):
         request(fake, parse=parse)
     parse.assert_not_called()
     assert len(fake.chat_payloads) == 1
@@ -80,22 +85,22 @@ def test_invalid_answer_retries_once_with_the_replacement_attempt():
     assert fake.chat_payloads[1]["messages"][0]["content"] == "system fix it"
 
     fake = FakeOllama(reply("not json"), reply("still not json"))
-    with pytest.raises(d.DubbingError, match="bad answer"):
+    with pytest.raises(DubbingError, match="bad answer"):
         request(fake, on_invalid=on_invalid)
     assert len(fake.chat_payloads) == 2
 
 
 def test_repeat_limit_retries_only_once():
     fake = FakeOllama(REPEAT, REPEAT)
-    with pytest.raises(d.DubbingError, match="Ollama HTTP 500.*token repeat limit reached"):
+    with pytest.raises(DubbingError, match="Ollama HTTP 500.*token repeat limit reached"):
         request(fake)
     assert len(fake.chat_payloads) == 2
 
 
 def test_live_repeated_think_error_is_a_plain_failure_and_is_remembered():
     fake = FakeOllama(THINK, THINK)
-    engine = live.LiveEngine(d.Settings(ollama_opener=fake), "en", "zh")
-    with pytest.raises(d.DubbingError) as error:
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
+    with pytest.raises(DubbingError) as error:
         engine.translate("Hello")
     assert not isinstance(error.value, live.ChunkTranslationError)
     assert len(fake.chat_payloads) == 2
@@ -104,7 +109,7 @@ def test_live_repeated_think_error_is_a_plain_failure_and_is_remembered():
 
 def test_live_failed_plain_retry_keeps_the_retry_error_as_cause():
     fake = FakeOllama(REPEAT, (500, "model runner stopped"))
-    engine = live.LiveEngine(d.Settings(ollama_opener=fake), "en", "zh")
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     with pytest.raises(live.ChunkTranslationError) as error:
         engine.translate("Hello")
     assert "model runner stopped" in str(error.value.__cause__)
@@ -113,7 +118,7 @@ def test_live_failed_plain_retry_keeps_the_retry_error_as_cause():
 def test_think_fallback_without_callback_blocks_invalid_answer_retry():
     fake = FakeOllama(THINK, reply("not json"))
     on_invalid = Mock()
-    with pytest.raises(d.DubbingError, match="bad answer"):
+    with pytest.raises(DubbingError, match="bad answer"):
         request(fake, on_invalid=on_invalid)
     assert len(fake.chat_payloads) == 2
     on_invalid.assert_not_called()
@@ -134,7 +139,7 @@ def test_think_fallback_with_callback_still_allows_invalid_answer_retry():
 
 def test_think_error_after_retry_respects_callback_mode():
     fake = FakeOllama(REPEAT, THINK)
-    with pytest.raises(d.DubbingError, match="does not support thinking"):
+    with pytest.raises(DubbingError, match="does not support thinking"):
         request(fake)
     assert len(fake.chat_payloads) == 2
     assert fake.chat_payloads[1]["think"] is False
@@ -151,14 +156,14 @@ def test_think_error_after_retry_respects_callback_mode():
 def test_retry_budget_is_shared_between_repeat_limit_and_invalid_answer():
     on_invalid = Mock()
     fake = FakeOllama(REPEAT, reply("not json"))
-    with pytest.raises(d.DubbingError, match="bad answer"):
+    with pytest.raises(DubbingError, match="bad answer"):
         request(fake, on_invalid=on_invalid)
     assert len(fake.chat_payloads) == 2
     on_invalid.assert_not_called()
 
     on_repeat_limit = Mock()
     fake = FakeOllama(reply("not json"), REPEAT)
-    with pytest.raises(d.DubbingError, match="token repeat limit reached"):
+    with pytest.raises(DubbingError, match="token repeat limit reached"):
         request(fake, on_repeat_limit=on_repeat_limit, on_invalid=lambda attempt, exc: attempt)
     assert len(fake.chat_payloads) == 2
     on_repeat_limit.assert_not_called()
@@ -171,7 +176,7 @@ def test_replacement_attempt_updates_timeout_schema_options_and_parser():
         "plain system", str.strip, schema=None, extra_options=d.REPEAT_RETRY_OPTIONS, timeout=12,
     )
     result = d.request_translation(
-        d.Settings(ollama_opener=fake), "hello", first,
+        Settings(ollama_opener=fake), "hello", first,
         keep_alive="3m", num_ctx=4096, num_predict=128, invalid_message="bad ({reason})",
         on_repeat_limit=lambda attempt: replacement,
     )
@@ -192,7 +197,7 @@ def test_replacement_attempt_updates_timeout_schema_options_and_parser():
 @pytest.mark.parametrize("bad_envelope", [{}, {"message": None}, {"message": {}}])
 def test_malformed_response_envelope_reports_cause_or_retries(bad_envelope):
     fake = FakeOllama(bad_envelope)
-    with pytest.raises(d.DubbingError, match="bad answer") as error:
+    with pytest.raises(DubbingError, match="bad answer") as error:
         request(fake)
     assert isinstance(error.value.__cause__, (KeyError, TypeError))
     assert len(fake.chat_payloads) == 1
@@ -207,7 +212,7 @@ def test_malformed_response_envelope_reports_cause_or_retries(bad_envelope):
 def test_unrelated_ollama_error_invokes_no_callbacks():
     fake = FakeOllama((500, "model runner stopped"))
     on_repeat_limit, on_invalid, on_think_unsupported = Mock(), Mock(), Mock()
-    with pytest.raises(d.DubbingError, match="model runner stopped"):
+    with pytest.raises(DubbingError, match="model runner stopped"):
         request(
             fake,
             on_repeat_limit=on_repeat_limit,
@@ -225,7 +230,7 @@ def test_file_mode_resets_thinking_on_next_batch_and_keeps_default_timeout():
     batch1 = {"message": {"content": json.dumps({"segments": [{"id": n, "text": f"t{n}"} for n in range(1, 13)]})}}
     batch2 = {"message": {"content": json.dumps({"segments": [{"id": n, "text": f"t{n}"} for n in range(13, 15)]})}}
     fake = FakeOllama(THINK, batch1, batch2)
-    d.translate_segments(segments, "en", d.Settings(ollama_opener=fake))
+    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
     assert [s.target for s in segments] == [f"t{n}" for n in range(1, 15)]
     assert len(fake.chat_payloads) == 3
     assert fake.chat_payloads[0]["think"] is False
@@ -254,11 +259,11 @@ def test_parse_segment_translations_validates_and_strips():
 @pytest.mark.parametrize("bad_plain", ["   ", "", "x" * (d.MAX_TEXT_CHARS + 1)])
 def test_live_plain_retry_rejects_blank_or_oversized_text_as_chunk_error(bad_plain, caplog):
     fake = FakeOllama(REPEAT, reply(bad_plain, done_reason="stop"))
-    engine = live.LiveEngine(d.Settings(ollama_opener=fake), "en", "zh")
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
     with caplog.at_level("WARNING", logger=live.LOGGER.name):
         with pytest.raises(live.ChunkTranslationError) as error:
             engine.translate("Hello")
-    assert isinstance(error.value.__cause__, d.DubbingError)
+    assert isinstance(error.value.__cause__, DubbingError)
     assert "格式錯誤" in str(error.value.__cause__)
     assert len(fake.chat_payloads) == 2
     assert any("retrying as plain text" in record.message for record in caplog.records)
@@ -266,8 +271,8 @@ def test_live_plain_retry_rejects_blank_or_oversized_text_as_chunk_error(bad_pla
 
 def test_live_think_error_before_invalid_answer_still_remembers_no_thinking():
     fake = FakeOllama(THINK, reply("not json", done_reason="stop"))
-    engine = live.LiveEngine(d.Settings(ollama_opener=fake), "en", "zh")
-    with pytest.raises(d.DubbingError, match="格式錯誤") as error:
+    engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
+    with pytest.raises(DubbingError, match="格式錯誤") as error:
         engine.translate("Hello")
     assert not isinstance(error.value, live.ChunkTranslationError)
     assert len(fake.chat_payloads) == 2
@@ -276,9 +281,45 @@ def test_live_think_error_before_invalid_answer_still_remembers_no_thinking():
 
 def test_live_same_language_skips_ollama_except_chinese():
     fake = FakeOllama()
-    assert live.LiveEngine(d.Settings(ollama_opener=fake), "en", "en").translate("Hello") == "Hello"
+    assert live.LiveEngine(Settings(ollama_opener=fake), "en", "en").translate("Hello") == "Hello"
     assert fake.calls == []
 
     fake_zh = FakeOllama(reply('{"text": " 軟體 "}', done_reason="stop"))
-    assert live.LiveEngine(d.Settings(ollama_opener=fake_zh), "zh", "zh").translate("软件") == "軟體"
+    assert live.LiveEngine(Settings(ollama_opener=fake_zh), "zh", "zh").translate("软件") == "軟體"
     assert len(fake_zh.chat_payloads) == 1
+
+
+def test_translation_module_does_not_import_dubbing():
+    repo_root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-c", 'import sys, translation; assert "dubbing" not in sys.modules'],
+        cwd=repo_root,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_dubbing_still_runs_as_a_script(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    missing = tmp_path / "missing.wav"
+    out = tmp_path / "out.json"
+    result = subprocess.run(
+        [
+            sys.executable, "dubbing.py", "transcribe", str(missing), str(out),
+            "--language", "en", "--model", "small", "--device", "cpu",
+        ],
+        cwd=repo_root,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 1
+    assert "missing.wav" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not out.exists()

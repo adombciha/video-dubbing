@@ -10,8 +10,6 @@ import gradio as gr
 
 from dubbing import (
     DIRECTIONS,
-    DubbingError,
-    Settings,
     SpeechTimingError,
     apply_edits,
     check_environment,
@@ -19,6 +17,7 @@ from dubbing import (
     render_job,
     translate_segments,
 )
+from dubbing_common import DubbingError, Settings
 
 CSS = """
 .gradio-container { max-width: 1080px !important; margin: auto; }

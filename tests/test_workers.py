@@ -11,6 +11,7 @@ import pytest
 import cosyvoice_protocol
 import cosyvoice_worker
 import dubbing
+from dubbing_common import DubbingError
 
 
 @pytest.fixture
@@ -193,7 +194,7 @@ def test_whisper_rejects_wrong_sample_rate_and_empty_wav(tmp_path, rate, frames)
     with wave.open(str(audio), "wb") as target:
         target.setparams((1, 2, rate, 0, "NONE", "not compressed"))
         target.writeframes(frames)
-    with pytest.raises(dubbing.DubbingError, match="辨識音訊"):
+    with pytest.raises(DubbingError, match="辨識音訊"):
         dubbing.transcribe_worker(SimpleNamespace(audio=str(audio)))
 
 
