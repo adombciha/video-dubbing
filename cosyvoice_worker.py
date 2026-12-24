@@ -1,18 +1,21 @@
 """Run CosyVoice in its own environment, reusing weights within one render."""
 
+from __future__ import annotations
+
 import argparse
 import gc
 import json
 import sys
 from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
+from typing import Any, TextIO
 
 import cosyvoice_protocol as protocol
 
 REFERENCE_ID = "dubbing-reference"
 
 
-def synthesize(model, request_path, torch, torchaudio, timings):
+def synthesize(model: Any, request_path: Path, torch: Any, torchaudio: Any, timings: Path | None) -> None:
     request = json.loads(request_path.read_text(encoding="utf-8"))
     for segment in request["segments"]:
         with protocol.timed_phase(timings, "speech", attempt=request_path.parent.name, segment_id=segment["id"]):
@@ -29,7 +32,7 @@ def synthesize(model, request_path, torch, torchaudio, timings):
         print(f"Generated segment {segment['id']}", flush=True)
 
 
-def serve(model, torch, torchaudio, timings, stream):
+def serve(model: Any, torch: Any, torchaudio: Any, timings: Path | None, stream: TextIO) -> None:
     reference = None
     parked = False
     protocol.reply(stream, "ready")
@@ -68,7 +71,7 @@ def serve(model, torch, torchaudio, timings, stream):
         protocol.reply(stream, "done", request=str(request_path))
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
     parser.add_argument("--model", required=True)

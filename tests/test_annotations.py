@@ -1,4 +1,4 @@
-"""Type-annotation checks for the shared protocol, common and translation modules."""
+"""Type-annotation checks for the shared protocol, common, translation and CosyVoice worker modules."""
 
 from __future__ import annotations
 
@@ -10,10 +10,12 @@ from pathlib import Path
 import pytest
 
 import cosyvoice_protocol
+import cosyvoice_worker
 import dubbing_common
 import translation
 
 SHARED_MODULES = [cosyvoice_protocol, dubbing_common, translation]
+ANNOTATED_MODULES = [*SHARED_MODULES, cosyvoice_worker]
 BARE_GENERICS = (dict, list, tuple, collections.abc.Callable, typing.Callable)
 
 
@@ -44,7 +46,7 @@ def has_bare_generic(hint: object) -> bool:
     return False
 
 
-@pytest.mark.parametrize("module", SHARED_MODULES, ids=lambda m: m.__name__)
+@pytest.mark.parametrize("module", ANNOTATED_MODULES, ids=lambda m: m.__name__)
 def test_shared_module_functions_are_fully_annotated(module):
     missing = {}
     for fn in module_functions(module):
@@ -56,7 +58,7 @@ def test_shared_module_functions_are_fully_annotated(module):
     assert missing == {}
 
 
-@pytest.mark.parametrize("module", SHARED_MODULES, ids=lambda m: m.__name__)
+@pytest.mark.parametrize("module", ANNOTATED_MODULES, ids=lambda m: m.__name__)
 def test_shared_module_annotations_have_no_bare_generics(module):
     bare = [
         f"{owner.__name__}.{field}"
@@ -111,3 +113,31 @@ def test_protocol_annotations_are_not_evaluated_by_the_worker_interpreter():
 )
 def test_formerly_bare_fields_declare_their_type_arguments(owner, field, expected):
     assert typing.get_type_hints(owner)[field] == expected
+
+
+def test_worker_signatures_match_what_main_passes():
+    assert typing.get_type_hints(cosyvoice_worker.synthesize) == {
+        "model": typing.Any,
+        "request_path": Path,
+        "torch": typing.Any,
+        "torchaudio": typing.Any,
+        "timings": Path | None,
+        "return": type(None),
+    }
+    assert typing.get_type_hints(cosyvoice_worker.serve) == {
+        "model": typing.Any,
+        "torch": typing.Any,
+        "torchaudio": typing.Any,
+        "timings": Path | None,
+        "stream": typing.TextIO,
+        "return": type(None),
+    }
+    assert typing.get_type_hints(cosyvoice_worker.main) == {
+        "return": type(None),
+    }
+
+
+def test_worker_annotations_are_not_evaluated_at_import():
+    for fn in module_functions(cosyvoice_worker):
+        assert fn.__annotations__, fn.__name__
+        assert all(isinstance(value, str) for value in fn.__annotations__.values()), fn.__name__
