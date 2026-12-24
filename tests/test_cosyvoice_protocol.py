@@ -212,21 +212,33 @@ def test_real_worker_handles_unicode_paths_and_redirects_worker_stdout_to_log(tm
     assert "TIMING " in log
 
 
-def test_real_worker_positional_mode_still_produces_protocol_wav_and_timings(tmp_path, fake_cosyvoice_root):
+@pytest.mark.parametrize("extra", [[], ["--serve"]])
+def test_real_worker_rejects_positional_request(tmp_path, fake_cosyvoice_root, extra):
     folder = tmp_path / "single"
     request = write_request(folder, target="Standalone")
     timings = tmp_path / protocol.TIMING_NAME
     result = subprocess.run(
         [sys.executable, str(dubbing.ROOT / "cosyvoice_worker.py"), str(request),
-         "--root", str(fake_cosyvoice_root), "--model", str(tmp_path), "--timings", str(timings)],
-        capture_output=True, text=True, timeout=30,
+         "--root", str(fake_cosyvoice_root), "--model", str(tmp_path), "--timings", str(timings), *extra],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
     )
-    assert result.returncode == 0, result.stderr
-    assert dubbing.wav_info(folder / protocol.speech_name(1)) > 0
-    assert dubbing.wav_info(folder / protocol.speech_name(2)) > 0
-    phases = [json.loads(line)["phase"] for line in timings.read_text(encoding="utf-8").splitlines()]
-    assert phases.count("model_load") == 1
-    assert phases.count("speech") == 2
+    assert result.returncode == 2
+    assert "unrecognized arguments" in result.stderr
+    assert str(request) in result.stderr
+    assert protocol.RESPONSE_PREFIX not in result.stdout
+    assert not list(folder.glob("speech-*.wav"))
+    assert not timings.exists()
+
+
+def test_real_worker_requires_a_mode(tmp_path, fake_cosyvoice_root):
+    result = subprocess.run(
+        [sys.executable, str(dubbing.ROOT / "cosyvoice_worker.py"),
+         "--root", str(fake_cosyvoice_root), "--model", str(tmp_path)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 2
+    assert "--check" in result.stderr
+    assert "--serve" in result.stderr
 
 
 def test_real_worker_startup_error_is_reported_by_session(tmp_path, fake_cosyvoice_root):
