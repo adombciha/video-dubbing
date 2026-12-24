@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 import app
 from dubbing import Job, SpeechTimingError
 from dubbing_common import DubbingError, Segment, Settings
+from fake_ollama import FakeOllama
 
 
 @pytest.fixture
@@ -110,3 +112,31 @@ def test_startup_keeps_service_local_and_sharing_disabled(monkeypatch, demo):
     assert calls[0]["server_name"] == "127.0.0.1"
     assert calls[0]["share"] is False
     assert calls[0]["auth"] is None
+
+
+def retranslate_with(tmp_path, fake):
+    job = Job(tmp_path, tmp_path / "original.mp4", tmp_path / "original.wav", 4, "zh", "en",
+              [Segment(1, 0, 3, "原文", "Old translation")])
+    demo = app.build_app(Settings(ollama_opener=fake))
+    rows = [["1", "0.00–3.00 秒", "修正後的原文", "Old translation"]]
+    return job, lambda progress: handler(demo, "retranslate")(job, rows, progress)
+
+
+def test_retranslate_sends_edited_source_and_saves_the_new_translation(tmp_path):
+    content = json.dumps({"segments": [{"id": 1, "text": "New translation"}]})
+    fake = FakeOllama({"message": {"content": content}})
+    _, retranslate = retranslate_with(tmp_path, fake)
+    progress = []
+    output = retranslate(lambda *args: progress.append(args))
+    assert json.loads(fake.chat_payloads[0]["messages"][1]["content"])[0]["text"] == "修正後的原文"
+    assert output[1][0][2:] == ["修正後的原文", "New translation"]
+    saved = json.loads((tmp_path / "job.json").read_text(encoding="utf-8"))
+    assert saved["segments"][0]["target"] == "New translation"
+    assert progress == [(1.0, "翻譯中")]
+
+
+def test_retranslate_shows_ollama_failure_and_keeps_the_old_translation(tmp_path):
+    job, retranslate = retranslate_with(tmp_path, FakeOllama((500, "model runner stopped")))
+    with pytest.raises(gr.Error, match="model runner stopped"):
+        retranslate(lambda *_: None)
+    assert job.segments[0].target == "Old translation"

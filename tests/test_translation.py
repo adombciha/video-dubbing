@@ -341,3 +341,26 @@ def test_dubbing_still_runs_as_a_script(tmp_path):
     assert "missing.wav" in result.stderr
     assert "Traceback" not in result.stderr
     assert not out.exists()
+
+
+def test_file_mode_rejects_unsupported_language_before_calling_ollama():
+    segments = [Segment(1, 0, 1, "a")]
+    fake = FakeOllama()
+    with pytest.raises(DubbingError, match="不支援的翻譯語系。"):
+        translation.translate_segments(segments, "fr", Settings(ollama_opener=fake))
+    assert fake.calls == []
+    assert segments[0].target == ""
+
+
+def test_file_mode_japanese_reports_progress_and_keeps_earlier_batches_on_failure():
+    segments = [Segment(n, n, n + 0.5, f"src {n}") for n in range(1, 15)]
+    batch1 = reply(json.dumps({"segments": [{"id": n, "text": f"訳{n}"} for n in range(1, 13)]}))
+    fake = FakeOllama(batch1, (500, "model runner stopped"))
+    progress = Mock()
+    with pytest.raises(DubbingError, match="model runner stopped"):
+        translation.translate_segments(segments, "ja", Settings(ollama_opener=fake), progress)
+    progress.assert_called_once_with(12 / 14, "翻譯中")
+    assert [s.target for s in segments] == [f"訳{n}" for n in range(1, 13)] + ["", ""]
+    system, user = (message["content"] for message in fake.chat_payloads[0]["messages"])
+    assert "自然な話し言葉の日本語" in system
+    assert json.loads(user)[0] == {"id": 1, "text": "src 1", "seconds": 0.5, "max_characters": 2}
