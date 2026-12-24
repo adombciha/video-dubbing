@@ -212,7 +212,7 @@ def test_real_worker_handles_unicode_paths_and_redirects_worker_stdout_to_log(tm
     assert "TIMING " in log
 
 
-@pytest.mark.parametrize("extra", [[], ["--serve"]])
+@pytest.mark.parametrize("extra", [[], ["--serve"], ["--check"]])
 def test_real_worker_rejects_positional_request(tmp_path, fake_cosyvoice_root, extra):
     folder = tmp_path / "single"
     request = write_request(folder, target="Standalone")
@@ -239,6 +239,55 @@ def test_real_worker_requires_a_mode(tmp_path, fake_cosyvoice_root):
     assert result.returncode == 2
     assert "--check" in result.stderr
     assert "--serve" in result.stderr
+
+
+def run_real_worker(fake_root: Path, model: Path, *flags: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(dubbing.ROOT / "cosyvoice_worker.py"),
+         "--root", str(fake_root), "--model", str(model), *flags],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+    )
+
+
+def cosyvoice_dependency_check(fake_root: Path, model: Path) -> tuple:
+    """Run the main program's own health check, which calls the real worker with --check."""
+    settings = replace(Settings(), cosyvoice_python=sys.executable, cosyvoice_root=fake_root,
+                       cosyvoice_model=model, whisper_model=str(model))
+    checks = {label: (ok, detail) for label, ok, detail in dubbing.check_environment(settings, online=False)}
+    return checks["CosyVoice 依賴"]
+
+
+def test_environment_check_accepts_real_worker_without_loading_weights(tmp_path, fake_cosyvoice_root):
+    with (fake_cosyvoice_root / "cosyvoice/cli/cosyvoice.py").open("a", encoding="utf-8") as module:
+        module.write('def refuse(self, model_dir):\n'
+                     '    raise AssertionError("weights loaded")\n'
+                     'AutoModel.__init__ = refuse\n')
+    ok, detail = cosyvoice_dependency_check(fake_cosyvoice_root, tmp_path)
+    assert ok, detail
+    assert detail.startswith("CosyVoice imports OK")
+    assert protocol.RESPONSE_PREFIX not in detail
+
+
+def test_real_worker_check_failure_is_reported_without_protocol_lines(tmp_path, fake_cosyvoice_root):
+    (fake_cosyvoice_root / "cosyvoice/cli/cosyvoice.py").write_text(
+        'raise ImportError("missing dependency")\n', encoding="utf-8")
+    result = run_real_worker(fake_cosyvoice_root, tmp_path, "--check")
+    assert result.returncode != 0
+    assert "missing dependency" in result.stderr
+    assert protocol.RESPONSE_PREFIX not in result.stdout
+    ok, detail = cosyvoice_dependency_check(fake_cosyvoice_root, tmp_path)
+    assert not ok
+    assert "missing dependency" in detail
+
+
+def test_real_worker_check_with_serve_only_checks_and_keeps_stdout_clean(tmp_path, fake_cosyvoice_root):
+    timings = tmp_path / protocol.TIMING_NAME
+    result = run_real_worker(fake_cosyvoice_root, tmp_path, "--check", "--serve", "--timings", str(timings))
+    assert result.returncode == 0, result.stderr
+    assert "imports OK" in result.stderr
+    assert result.stdout == ""
+    phases = [json.loads(line)["phase"] for line in timings.read_text(encoding="utf-8").splitlines()]
+    assert "model_load" not in phases
 
 
 def test_real_worker_startup_error_is_reported_by_session(tmp_path, fake_cosyvoice_root):
