@@ -9,13 +9,17 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any, TypeVar
 
 import numpy as np
+import numpy.typing as npt
 import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.base import RequestResponseEndpoint
 
 from dubbing import load_whisper
 from dubbing_common import DubbingError, Settings
@@ -29,19 +33,20 @@ RATE = PROTOCOL["sample_rate"]
 MAX_PCM_BYTES = RATE * PROTOCOL["chunk"]["server_max_seconds"] * 2
 MIN_PCM_BYTES = PROTOCOL["chunk"]["server_min_bytes"]
 LOGGER = logging.getLogger(__name__)
+T = TypeVar("T")
 
 
 class ChunkTranslationError(DubbingError):
     pass
 
 
-def decode_audio(data):
+def decode_audio(data: object) -> npt.NDArray[np.float32]:
     if not isinstance(data, bytes) or not MIN_PCM_BYTES <= len(data) <= MAX_PCM_BYTES or len(data) % 2:
         raise DubbingError("音訊片段格式或長度不符，請重新開始收音。")
     return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
 
 
-def parse_config(text):
+def parse_config(text: Any) -> tuple[str, str]:
     try:
         if len(text) > 1024:
             raise ValueError("config size")
@@ -60,14 +65,14 @@ def checked_text(text: object) -> str:
 
 
 class LiveEngine:
-    def __init__(self, settings, source, target):
+    def __init__(self, settings: Settings, source: str, target: str) -> None:
         self.settings, self.source, self.target = settings, source, target
-        self.whisper = None
+        self.whisper: Any = None
         self.ollama_loaded = False
         self.ollama_context = 2048
         self.no_thinking = True
 
-    def open(self):
+    def open(self) -> None:
         # Live mode favours latency and VRAM over accuracy: int8 weights with float16 compute on GPU.
         self.whisper = load_whisper(self.settings.whisper_model, self.settings.asr_device, "int8_float16")
         if self.source != self.target or self.target == "zh":
@@ -79,7 +84,7 @@ class LiveEngine:
             }, timeout=60)
             self._sync_ollama_context()
 
-    def _sync_ollama_context(self):
+    def _sync_ollama_context(self) -> None:
         # Other clients may use this model too; match its allocation before requesting work.
         for model in ollama_request(self.settings, "/api/ps", timeout=10).get("models", []):
             context = model.get("context_length")
@@ -87,7 +92,7 @@ class LiveEngine:
                 self.ollama_context = context
                 break
 
-    def process(self, audio):
+    def process(self, audio: npt.NDArray[np.float32]) -> dict[str, Any]:
         started = time.perf_counter()
         segments, _ = self.whisper.transcribe(
             audio, language=self.source, task="transcribe", beam_size=1,
@@ -110,7 +115,7 @@ class LiveEngine:
                 "translation_seconds": round(finished - asr_done, 2) if source else 0,
                 "seconds": round(finished - started, 2), "audio_seconds": round(len(audio) / RATE, 2)}
 
-    def translate(self, source):
+    def translate(self, source: str) -> str:
         if self.source == self.target and self.target != "zh":
             return source
         self._sync_ollama_context()
@@ -147,7 +152,7 @@ class LiveEngine:
                 raise
             raise ChunkTranslationError("本段翻譯失敗，顯示原文。") from exc
 
-    def close(self):
+    def close(self) -> None:
         try:
             if self.whisper is not None:
                 self.whisper.model.unload_model()
@@ -164,7 +169,7 @@ class LiveEngine:
                 self.ollama_loaded = False
 
 
-async def run_engine(function, *args):
+async def run_engine(function: Callable[..., T], *args: Any) -> T:
     # A cancelled await must finish its thread before the GPU session is released.
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
@@ -176,7 +181,7 @@ async def run_engine(function, *args):
             raise
 
 
-def create_app(settings=None):
+def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     username, password = os.getenv("DUBBING_USERNAME"), os.getenv("DUBBING_PASSWORD")
     if bool(username) != bool(password):
@@ -184,7 +189,7 @@ def create_app(settings=None):
     app = FastAPI(docs_url=None, redoc_url=None)
     lock = asyncio.Lock()
 
-    def authorized(headers):
+    def authorized(headers: Mapping[str, str]) -> bool:
         if not username:
             return True
         try:
@@ -196,7 +201,7 @@ def create_app(settings=None):
             return False
 
     @app.middleware("http")
-    async def authenticate(request: Request, call_next):
+    async def authenticate(request: Request, call_next: RequestResponseEndpoint) -> Response:
         if not authorized(request.headers):
             return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Local subtitles"'})
         response = await call_next(request)
@@ -204,13 +209,13 @@ def create_app(settings=None):
         return response
 
     @app.get("/")
-    def index():
+    def index() -> FileResponse:
         return FileResponse(ASSETS / "index.html")
 
     app.mount("/static", StaticFiles(directory=ASSETS), name="static")
 
     @app.websocket("/ws/live")
-    async def live(websocket: WebSocket):
+    async def live(websocket: WebSocket) -> None:
         origin = websocket.headers.get("origin", "")
         expected_origin = f"{'https' if websocket.url.scheme == 'wss' else 'http'}://{websocket.url.netloc}"
         if origin != expected_origin or not authorized(websocket.headers):
@@ -260,7 +265,7 @@ def create_app(settings=None):
     return app
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="即時中英日翻譯字幕列")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)

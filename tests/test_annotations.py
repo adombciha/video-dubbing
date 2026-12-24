@@ -1,4 +1,4 @@
-"""Type-annotation checks for the shared protocol, common, translation and CosyVoice worker modules."""
+"""Type-annotation checks for the shared protocol, common, translation, CosyVoice worker and live captions modules."""
 
 from __future__ import annotations
 
@@ -10,15 +10,18 @@ import sys
 import typing
 from pathlib import Path
 
+import numpy as np
+import numpy.typing as npt
 import pytest
 
 import cosyvoice_protocol
 import cosyvoice_worker
 import dubbing_common
+import live_bar
 import translation
 
 SHARED_MODULES = [cosyvoice_protocol, dubbing_common, translation]
-ANNOTATED_MODULES = [*SHARED_MODULES, cosyvoice_worker]
+ANNOTATED_MODULES = [*SHARED_MODULES, cosyvoice_worker, live_bar]
 BARE_GENERICS = (dict, list, tuple, collections.abc.Callable, typing.Callable)
 
 
@@ -164,3 +167,49 @@ def test_worker_types_resolve_without_the_model_packages(tmp_path):
 def test_worker_uses_syntax_the_python_310_environment_can_parse():
     source = Path(cosyvoice_worker.__file__).read_text(encoding="utf-8")
     ast.parse(source, filename="cosyvoice_worker.py", feature_version=(3, 10))
+
+
+@pytest.mark.parametrize("module", ANNOTATED_MODULES, ids=lambda m: m.__name__)
+def test_methods_and_nested_functions_are_fully_annotated(module):
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    missing = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        params = [
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+            *(arg for arg in (node.args.vararg, node.args.kwarg) if arg is not None),
+        ]
+        absent = [arg.arg for arg in params if arg.arg not in {"self", "cls"} and arg.annotation is None]
+        if node.returns is None:
+            absent.append("return")
+        if absent:
+            missing[node.name] = absent
+    assert missing == {}
+
+
+def test_live_engine_signatures_match_what_the_websocket_passes():
+    assert typing.get_type_hints(live_bar.LiveEngine.__init__) == {
+        "settings": dubbing_common.Settings,
+        "source": str,
+        "target": str,
+        "return": type(None),
+    }
+    assert typing.get_type_hints(live_bar.LiveEngine.process) == {
+        "audio": npt.NDArray[np.float32],
+        "return": dict[str, typing.Any],
+    }
+    assert typing.get_type_hints(live_bar.LiveEngine.translate) == {
+        "source": str,
+        "return": str,
+    }
+    assert typing.get_type_hints(live_bar.decode_audio) == {
+        "data": object,
+        "return": npt.NDArray[np.float32],
+    }
+    assert typing.get_type_hints(live_bar.parse_config) == {
+        "text": typing.Any,
+        "return": tuple[str, str],
+    }
