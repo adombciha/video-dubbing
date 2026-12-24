@@ -644,6 +644,20 @@ def test_live_close_releases_ollama_through_injected_opener():
     assert fake.calls == [("/api/generate", {"model": "custom:7b", "keep_alive": 0, "stream": False}, 10)]
 
 
+def test_binary_first_message_is_reported_as_a_language_error(client):
+    app, engines = client
+    with connect(app) as socket:
+        socket.send_bytes(b"\x00\x00")
+        assert socket.receive_json() == {"type": "error", "message": "請選擇繁體中文、英文或日文。"}
+    assert engines == []
+
+
+def test_engine_that_never_opened_closes_without_contacting_ollama():
+    engine = live.LiveEngine(Settings(), "en", "zh")
+    assert engine.whisper is None
+    engine.close()  # the autouse fixture fails on any real request
+
+
 def test_missing_opener_is_refused_before_reaching_real_urlopen():
     engine = live.LiveEngine(Settings(), "en", "zh")
     with pytest.raises(AssertionError, match="real urllib.request.urlopen"):

@@ -213,3 +213,33 @@ def test_live_engine_signatures_match_what_the_websocket_passes():
         "text": typing.Any,
         "return": tuple[str, str],
     }
+
+
+def test_live_return_types_and_engine_runner_match_the_plan():
+    for method in ("open", "_sync_ollama_context", "close"):
+        assert typing.get_type_hints(getattr(live_bar.LiveEngine, method)) == {"return": type(None)}
+    assert typing.get_type_hints(live_bar.main) == {"return": type(None)}
+    assert typing.get_type_hints(live_bar.create_app) == {
+        "settings": dubbing_common.Settings | None,
+        "return": live_bar.FastAPI,
+    }
+    # run_engine hands back whatever the engine method returns.
+    runner = typing.get_type_hints(live_bar.run_engine)
+    result = runner["return"]
+    assert isinstance(result, typing.TypeVar)
+    assert runner["function"] == collections.abc.Callable[..., result]
+    assert runner["args"] is typing.Any
+
+
+def test_live_route_annotations_resolve_and_add_no_response_model(monkeypatch):
+    # FastAPI reads these at runtime; a non-Response return type would start filtering the response.
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    app = live_bar.create_app(dubbing_common.Settings())
+    routes = {route.path: route for route in app.routes if hasattr(route, "endpoint")}
+    assert typing.get_type_hints(routes["/"].endpoint) == {"return": live_bar.FileResponse}
+    assert routes["/"].response_model is None
+    assert typing.get_type_hints(routes["/ws/live"].endpoint) == {
+        "websocket": live_bar.WebSocket,
+        "return": type(None),
+    }
