@@ -23,6 +23,7 @@
 - `ROOT`、`Settings`、`DubbingError` 從 `dubbing.py` 搬到新檔 `dubbing_common.py`；`ollama_request`、`classify_ollama_error`、`answer_truncated`、`translation_payload` 搬到新檔 `translation.py`。行為沒有改變。`request_translation` 與其餘翻譯程式仍在 `dubbing.py`（#1 決定 1，尚未完成 #1）。
 - `TranslationAttempt`、`request_translation`、`parse_segment_translations`、`translate_segments` 與常數 `MAX_TEXT_CHARS`、`REPEAT_RETRY_OPTIONS`、`TARGET_LANGUAGES` 從 `dubbing.py` 搬到 `translation.py`，`Segment` 搬到 `dubbing_common.py`。行為沒有改變（#1 決定 1，#1 到此完成）。
 - 共用模組 `cosyvoice_protocol.py`、`dubbing_common.py`、`translation.py` 補齊型別標註，行為沒有改變（#6 第 2 步的標註部分，尚未完成 #6：mypy 檢查與 strict 名單還沒加入）。
+- `cosyvoice_worker.py` 補齊型別標註，行為沒有改變（#6 第 3 步的第一個檔案，尚未完成 #6：`dubbing.py`、`live_bar.py` 的標註、mypy 檢查與 strict 名單還沒加入）。
 
 ### Removed
 
@@ -43,3 +44,4 @@
 - 新增測試確認搬移的翻譯程式不再留在 `dubbing`，另測介面的重新翻譯（成功與 Ollama 失敗）、不支援的語系，以及日文分批翻譯在後面批次失敗時保留前面的譯文。既有測試只改了 import 與引用。
 - 位置參數模式的測試換成「傳入位置參數會被拒絕」的測試，分段合併與沒有音訊這兩項檢查改走 `--serve`，`tests/test_dubbing.py` 的假 session 不再依賴 worker 的命令列格式。另新增測試：不指定模式會報錯，`--check` 不載入模型權重、失敗時不輸出協定訊息，與 `--serve` 並用時只做檢查。
 - 新增 `tests/test_annotations.py`，檢查這三個共用模組的函式都有完整標註、名稱可解析，且沒有缺型別參數的 `dict`、`list`、`tuple`、`Callable`。
+- `tests/test_annotations.py` 也檢查 `cosyvoice_worker.py`：標註完整、沒有缺型別參數的泛型、import 時不求值；另確認解析標註不需要 torch、torchaudio、cosyvoice，且原始碼能以 Python 3.10 語法解析。
