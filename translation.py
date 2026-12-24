@@ -84,8 +84,8 @@ class TranslationAttempt:
     """What one Ollama call asks for and how its answer is read."""
     system: str
     parse: Callable[[str], Any]
-    schema: dict | None = None
-    extra_options: dict | None = None
+    schema: dict[str, Any] | None = None
+    extra_options: dict[str, Any] | None = None
     timeout: int = 180
 
 
