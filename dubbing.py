@@ -14,8 +14,11 @@ import sys
 import tempfile
 import threading
 import wave
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from types import TracebackType
+from typing import Any, TextIO
 
 import cosyvoice_protocol as protocol
 from dubbing_common import ROOT, DubbingError, Segment, Settings
@@ -33,7 +36,7 @@ MEDIA_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
 
 
 class SpeechTimingError(DubbingError):
-    def __init__(self, message, timing=None):
+    def __init__(self, message: str, timing: dict[int, dict[str, Any]] | None = None) -> None:
         super().__init__(message)
         self.timing = timing or {}
 
@@ -48,20 +51,20 @@ class Job:
     target_language: str
     segments: list[Segment]
 
-    def save(self):
+    def save(self) -> None:
         payload = asdict(self)
         for key in ("folder", "video", "audio"):
             payload[key] = str(payload[key])
         atomic_json(self.folder / "job.json", payload)
 
 
-def atomic_json(path: Path, value):
+def atomic_json(path: Path, value: object) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(path)
 
 
-def run_command(command: list[str], timeout: int = 1800):
+def run_command(command: list[str], timeout: int = 1800) -> str:
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
@@ -75,13 +78,15 @@ def run_command(command: list[str], timeout: int = 1800):
 
 
 class CosyVoiceSession:
-    def __init__(self, settings: Settings, folder: Path, timeout=3600):
+    def __init__(self, settings: Settings, folder: Path, timeout: float = 3600) -> None:
         self.settings, self.folder, self.timeout = settings, folder, timeout
-        self.process = self.log = self.reader = None
-        self.responses = queue.Queue()
+        self.process: subprocess.Popen[str] | None = None
+        self.log: TextIO | None = None
+        self.reader: threading.Thread | None = None
+        self.responses: queue.Queue[str | None] = queue.Queue()
         self.ready = False
 
-    def __enter__(self):
+    def __enter__(self) -> CosyVoiceSession:
         try:
             self.log = (self.folder / protocol.LOG_NAME).open("a", encoding="utf-8", buffering=1)
             self.process = subprocess.Popen(
@@ -100,7 +105,7 @@ class CosyVoiceSession:
             self.close(abort=True)
             raise
 
-    def _read_output(self):
+    def _read_output(self) -> None:
         try:
             for line in self.process.stdout:
                 payload = protocol.parse_reply(line)
@@ -111,7 +116,7 @@ class CosyVoiceSession:
         finally:
             self.responses.put(None)
 
-    def _receive(self, expected, request=None):
+    def _receive(self, expected: str, request: Path | None = None) -> None:
         try:
             line = self.responses.get(timeout=self.timeout)
         except queue.Empty as exc:
@@ -128,7 +133,7 @@ class CosyVoiceSession:
         except (ValueError, AttributeError) as exc:
             raise DubbingError("CosyVoice 工作程序回應格式錯誤。") from exc
 
-    def synthesize(self, request: Path):
+    def synthesize(self, request: Path) -> None:
         request = request.resolve()
         try:
             self.process.stdin.write(protocol.format_request(request))
@@ -140,7 +145,7 @@ class CosyVoiceSession:
             self.ready = True
         self._receive("done", request)
 
-    def close(self, abort=False):
+    def close(self, abort: bool = False) -> None:
         if self.process is not None:
             try:
                 self.process.stdin.close()
@@ -162,11 +167,16 @@ class CosyVoiceSession:
         if self.log is not None:
             self.log.close()
 
-    def __exit__(self, exc_type, exc, traceback):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close(abort=exc_type is not None)
 
 
-def check_environment(settings: Settings, online=True):
+def check_environment(settings: Settings, online: bool = True) -> list[tuple[str, bool, str]]:
     checks = []
     for label, executable in (("FFmpeg", settings.ffmpeg), ("ffprobe", settings.ffprobe)):
         checks.append((label, bool(shutil.which(executable)), executable))
@@ -201,7 +211,7 @@ def check_environment(settings: Settings, online=True):
     return checks
 
 
-def probe_video(path: Path, settings: Settings):
+def probe_video(path: Path, settings: Settings) -> float:
     if not path.is_file() or path.suffix.lower() not in MEDIA_EXTENSIONS:
         raise DubbingError("請選擇本機 MP4、MOV、M4V、MKV、WebM 或 AVI 影片。")
     if not 0 < path.stat().st_size <= MAX_BYTES:
@@ -221,7 +231,7 @@ def probe_video(path: Path, settings: Settings):
     return duration
 
 
-def validate_segments(segments: list[Segment], duration: float):
+def validate_segments(segments: list[Segment], duration: float) -> None:
     if not segments:
         raise DubbingError("沒有辨識到語音，請確認影片有清楚的人聲。")
     previous_end = 0.0
@@ -235,7 +245,12 @@ def validate_segments(segments: list[Segment], duration: float):
         previous_end = segment.end
 
 
-def prepare_video(video: str, direction: str, settings: Settings, progress=lambda *_: None):
+def prepare_video(
+    video: str,
+    direction: str,
+    settings: Settings,
+    progress: Callable[..., object] = lambda *_: None,
+) -> Job:
     if direction not in DIRECTIONS:
         raise DubbingError("請選擇翻譯方向。")
     if not video:
@@ -267,7 +282,7 @@ def prepare_video(video: str, direction: str, settings: Settings, progress=lambd
     return job
 
 
-def apply_edits(job: Job, rows):
+def apply_edits(job: Job, rows: object) -> None:
     if not isinstance(rows, list) or len(rows) != len(job.segments):
         raise DubbingError("請保留所有段落，只修改原文與譯文。")
     edited = []
@@ -281,7 +296,7 @@ def apply_edits(job: Job, rows):
     job.save()
 
 
-def wav_info(path: Path):
+def wav_info(path: Path) -> int:
     try:
         with wave.open(str(path), "rb") as audio:
             if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (1, 2, SAMPLE_RATE):
@@ -299,8 +314,8 @@ def wav_info(path: Path):
         raise DubbingError(f"無法讀取配音 WAV：{path.name}") from exc
 
 
-def write_srt(path: Path, segments: list[Segment], ends: list[float], translated=True):
-    def timestamp(seconds):
+def write_srt(path: Path, segments: list[Segment], ends: list[float], translated: bool = True) -> None:
+    def timestamp(seconds: float) -> str:
         value = round(seconds * 1000)
         hours, value = divmod(value, 3600000)
         minutes, value = divmod(value, 60000)
@@ -315,7 +330,7 @@ def write_srt(path: Path, segments: list[Segment], ends: list[float], translated
     path.write_text("\n".join(blocks), encoding="utf-8-sig")
 
 
-def assemble_audio(job: Job, clips: list[Path], folder: Path, settings: Settings):
+def assemble_audio(job: Job, clips: list[Path], folder: Path, settings: Settings) -> tuple[Path, list[float]]:
     if len(clips) != len(job.segments):
         raise DubbingError("合成語音段落數量不符。")
     total_frames = round(job.duration * SAMPLE_RATE)
@@ -370,7 +385,12 @@ def assemble_audio(job: Job, clips: list[Path], folder: Path, settings: Settings
     return output, ends
 
 
-def render_job(job: Job, reference: str | None, settings: Settings, progress=lambda *_: None):
+def render_job(
+    job: Job,
+    reference: str | None,
+    settings: Settings,
+    progress: Callable[..., object] = lambda *_: None,
+) -> tuple[Path, Path, Path]:
     validate_segments(job.segments, job.duration)
     if any(not segment.target.strip() for segment in job.segments):
         raise DubbingError("請先完成所有段落的譯文。")
@@ -439,7 +459,7 @@ def render_job(job: Job, reference: str | None, settings: Settings, progress=lam
     return output, translated_srt, source_srt
 
 
-def load_whisper(model, device, cuda_compute_type):
+def load_whisper(model: str, device: str, cuda_compute_type: str) -> Any:
     """Create a local-only faster-whisper model; CPU always uses int8."""
     from faster_whisper import WhisperModel
 
@@ -452,7 +472,7 @@ def load_whisper(model, device, cuda_compute_type):
     )
 
 
-def transcribe_worker(args):
+def transcribe_worker(args: argparse.Namespace) -> None:
     import numpy as np
 
     # The pipeline already decodes to PCM; pass samples to avoid decoding twice.
@@ -473,7 +493,7 @@ def transcribe_worker(args):
     atomic_json(Path(args.output), segments)
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="Local video dubbing tools")
     sub = parser.add_subparsers(dest="command", required=True)
     check = sub.add_parser("check", help="Check dependencies and Ollama connectivity")

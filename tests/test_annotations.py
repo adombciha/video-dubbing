@@ -1,4 +1,4 @@
-"""Type-annotation checks for the shared protocol, common, translation, CosyVoice worker and live captions modules."""
+"""Type-annotation checks for the shared protocol, common, translation, CosyVoice worker, live captions and dubbing pipeline modules."""
 
 from __future__ import annotations
 
@@ -16,12 +16,13 @@ import pytest
 
 import cosyvoice_protocol
 import cosyvoice_worker
+import dubbing
 import dubbing_common
 import live_bar
 import translation
 
 SHARED_MODULES = [cosyvoice_protocol, dubbing_common, translation]
-ANNOTATED_MODULES = [*SHARED_MODULES, cosyvoice_worker, live_bar]
+ANNOTATED_MODULES = [*SHARED_MODULES, cosyvoice_worker, live_bar, dubbing]
 BARE_GENERICS = (dict, list, tuple, collections.abc.Callable, typing.Callable)
 
 
@@ -241,5 +242,44 @@ def test_live_route_annotations_resolve_and_add_no_response_model(monkeypatch):
     assert routes["/"].response_model is None
     assert typing.get_type_hints(routes["/ws/live"].endpoint) == {
         "websocket": live_bar.WebSocket,
+        "return": type(None),
+    }
+
+
+def test_dubbing_signatures_match_what_the_ui_and_live_mode_use():
+    assert typing.get_type_hints(dubbing.check_environment)["return"] == list[tuple[str, bool, str]]
+    prepare_hints = typing.get_type_hints(dubbing.prepare_video)
+    assert prepare_hints["return"] is dubbing.Job
+    assert prepare_hints["progress"] == collections.abc.Callable[..., object]
+    assert typing.get_type_hints(dubbing.apply_edits) == {
+        "job": dubbing.Job,
+        "rows": object,
+        "return": type(None),
+    }
+    assert typing.get_type_hints(dubbing.assemble_audio)["return"] == tuple[Path, list[float]]
+    render_hints = typing.get_type_hints(dubbing.render_job)
+    assert render_hints["return"] == tuple[Path, Path, Path]
+    assert render_hints["reference"] == str | None
+    assert typing.get_type_hints(dubbing.load_whisper) == {
+        "model": str,
+        "device": str,
+        "cuda_compute_type": str,
+        "return": typing.Any,
+    }
+
+
+def test_cosyvoice_session_signatures_match_the_render_loop():
+    assert typing.get_type_hints(dubbing.CosyVoiceSession.__enter__)["return"] is dubbing.CosyVoiceSession
+    assert typing.get_type_hints(dubbing.CosyVoiceSession.synthesize) == {
+        "request": Path,
+        "return": type(None),
+    }
+    assert typing.get_type_hints(dubbing.CosyVoiceSession.close) == {
+        "abort": bool,
+        "return": type(None),
+    }
+    assert typing.get_type_hints(dubbing.CosyVoiceSession._receive) == {
+        "expected": str,
+        "request": Path | None,
         "return": type(None),
     }
