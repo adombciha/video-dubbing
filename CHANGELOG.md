@@ -23,6 +23,10 @@
 - `ROOT`、`Settings`、`DubbingError` 從 `dubbing.py` 搬到新檔 `dubbing_common.py`；`ollama_request`、`classify_ollama_error`、`answer_truncated`、`translation_payload` 搬到新檔 `translation.py`。行為沒有改變。`request_translation` 與其餘翻譯程式仍在 `dubbing.py`（#1 決定 1，尚未完成 #1）。
 - `TranslationAttempt`、`request_translation`、`parse_segment_translations`、`translate_segments` 與常數 `MAX_TEXT_CHARS`、`REPEAT_RETRY_OPTIONS`、`TARGET_LANGUAGES` 從 `dubbing.py` 搬到 `translation.py`，`Segment` 搬到 `dubbing_common.py`。行為沒有改變（#1 決定 1，#1 到此完成）。
 
+### Removed
+
+- 移除 `cosyvoice_worker.py` 的一次性模式，也就是位置參數 `request`。現在傳入它會得到參數錯誤。`--serve` 與 `--check` 沒有改變（#2 決定 2，#2 到此完成）。
+
 ### Tests
 
 - 新增 `answer_truncated` 的判斷測試、影片配音遇到截斷回答時重試一次的測試（含 JSON 可解析的情況）、連續兩次截斷時丟出 `DubbingError` 且不套用譯文的測試，以及即時字幕拒絕截斷結構化回答的測試。
@@ -36,3 +40,4 @@
 - 新增 `tests/test_translation.py`，用 `FakeOllama` 測 `request_translation` 的重試次數、think 退回、截斷與無效回答、`parse_segment_translations` 的檢查，以及即時字幕的錯誤類型與 `no_thinking` 是否記住。既有測試沒有修改。
 - 新增兩個子程序測試：`import translation` 不會載入 `dubbing`，以及 `dubbing.py` 仍可當腳本執行。另新增 `tests/test_dubbing_common.py`，測 `Settings.from_env` 的預設路徑、共用設定檔與環境變數，並確認 `dubbing_common` 不 import `dubbing`、`translation`、`live_bar`。既有測試只改了 import、引用與 patch 目標。
 - 新增測試確認搬移的翻譯程式不再留在 `dubbing`，另測介面的重新翻譯（成功與 Ollama 失敗）、不支援的語系，以及日文分批翻譯在後面批次失敗時保留前面的譯文。既有測試只改了 import 與引用。
+- 位置參數模式的測試換成「傳入位置參數會被拒絕」的測試，分段合併與沒有音訊這兩項檢查改走 `--serve`，`tests/test_dubbing.py` 的假 session 不再依賴 worker 的命令列格式。另新增測試：不指定模式會報錯，`--check` 不載入模型權重、失敗時不輸出協定訊息，與 `--serve` 並用時只做檢查。
