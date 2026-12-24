@@ -21,6 +21,7 @@
 - 影片配音與即時字幕的翻譯請求改由 `dubbing.translation_payload()` 一處組出，兩種模式只在 `keep_alive`、`num_ctx`、`num_predict` 三個參數上不同。`Settings` 新增欄位 `ollama_opener`，預設為 `None`，此時 `ollama_request` 照舊使用 `urllib.request.urlopen`；這個欄位不參與 `Settings` 的比較與 `repr`。請求內容與重試行為都沒有改變（#1 決定 1 與 5，尚未完成 #1）。
 - 影片配音與即時字幕的翻譯請求、重試與截斷判斷改由 `dubbing.request_translation()` 處理，每次呼叫的內容用 `dubbing.TranslationAttempt` 描述。影片配音的回答檢查移到 `dubbing.parse_segment_translations()`。請求內容、呼叫次數、timeout 與錯誤訊息都沒有改變（#1 決定 1，尚未完成 #1）。
 - `ROOT`、`Settings`、`DubbingError` 從 `dubbing.py` 搬到新檔 `dubbing_common.py`；`ollama_request`、`classify_ollama_error`、`answer_truncated`、`translation_payload` 搬到新檔 `translation.py`。行為沒有改變。`request_translation` 與其餘翻譯程式仍在 `dubbing.py`（#1 決定 1，尚未完成 #1）。
+- `TranslationAttempt`、`request_translation`、`parse_segment_translations`、`translate_segments` 與常數 `MAX_TEXT_CHARS`、`REPEAT_RETRY_OPTIONS`、`TARGET_LANGUAGES` 從 `dubbing.py` 搬到 `translation.py`，`Segment` 搬到 `dubbing_common.py`。行為沒有改變（#1 決定 1，#1 到此完成）。
 
 ### Tests
 
@@ -34,3 +35,4 @@
 - 影片配音的翻譯測試（`tests/test_dubbing.py`）也改用 `FakeOllama`，不再 patch `dubbing.ollama_request`，並加上防止誤連真正 Ollama 的 autouse fixture。測試名稱與斷言都沒有改變（#1 決定 5 完成，尚未完成 #1：剩決定 1）。
 - 新增 `tests/test_translation.py`，用 `FakeOllama` 測 `request_translation` 的重試次數、think 退回、截斷與無效回答、`parse_segment_translations` 的檢查，以及即時字幕的錯誤類型與 `no_thinking` 是否記住。既有測試沒有修改。
 - 新增兩個子程序測試：`import translation` 不會載入 `dubbing`，以及 `dubbing.py` 仍可當腳本執行。另新增 `tests/test_dubbing_common.py`，測 `Settings.from_env` 的預設路徑、共用設定檔與環境變數，並確認 `dubbing_common` 不 import `dubbing`、`translation`、`live_bar`。既有測試只改了 import、引用與 patch 目標。
+- 新增測試確認搬移的翻譯程式不再留在 `dubbing`，另測介面的重新翻譯（成功與 Ollama 失敗）、不支援的語系，以及日文分批翻譯在後面批次失敗時保留前面的譯文。既有測試只改了 import 與引用。
