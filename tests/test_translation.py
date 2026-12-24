@@ -9,9 +9,10 @@ from unittest.mock import Mock
 
 import pytest
 
-import dubbing as d
+import dubbing
 import live_bar as live
-from dubbing_common import DubbingError, Settings
+import translation
+from dubbing_common import DubbingError, Segment, Settings
 from fake_ollama import FakeOllama
 
 THINK = (400, "model does not support thinking")
@@ -32,8 +33,8 @@ def reply(content, **extra):
 def request(fake, **options):
     options.setdefault("on_repeat_limit", lambda attempt: attempt)
     parse = options.pop("parse", json.loads)
-    return d.request_translation(
-        Settings(ollama_opener=fake), "user", d.TranslationAttempt("system", parse),
+    return translation.request_translation(
+        Settings(ollama_opener=fake), "user", translation.TranslationAttempt("system", parse),
         keep_alive=0, invalid_message="bad answer ({reason})", **options)
 
 
@@ -171,11 +172,11 @@ def test_retry_budget_is_shared_between_repeat_limit_and_invalid_answer():
 
 def test_replacement_attempt_updates_timeout_schema_options_and_parser():
     fake = FakeOllama(REPEAT, reply("  plain result  "))
-    first = d.TranslationAttempt("json system", json.loads, schema={"type": "object"}, timeout=45)
-    replacement = d.TranslationAttempt(
-        "plain system", str.strip, schema=None, extra_options=d.REPEAT_RETRY_OPTIONS, timeout=12,
+    first = translation.TranslationAttempt("json system", json.loads, schema={"type": "object"}, timeout=45)
+    replacement = translation.TranslationAttempt(
+        "plain system", str.strip, schema=None, extra_options=translation.REPEAT_RETRY_OPTIONS, timeout=12,
     )
-    result = d.request_translation(
+    result = translation.request_translation(
         Settings(ollama_opener=fake), "hello", first,
         keep_alive="3m", num_ctx=4096, num_predict=128, invalid_message="bad ({reason})",
         on_repeat_limit=lambda attempt: replacement,
@@ -187,8 +188,8 @@ def test_replacement_attempt_updates_timeout_schema_options_and_parser():
     assert "format" not in retry_payload
     assert retry_payload["keep_alive"] == "3m"
     assert retry_payload["options"] == {
-        "temperature": d.REPEAT_RETRY_OPTIONS["temperature"],
-        "repeat_penalty": d.REPEAT_RETRY_OPTIONS["repeat_penalty"],
+        "temperature": translation.REPEAT_RETRY_OPTIONS["temperature"],
+        "repeat_penalty": translation.REPEAT_RETRY_OPTIONS["repeat_penalty"],
         "num_ctx": 4096,
         "num_predict": 128,
     }
@@ -226,11 +227,11 @@ def test_unrelated_ollama_error_invokes_no_callbacks():
 
 
 def test_file_mode_resets_thinking_on_next_batch_and_keeps_default_timeout():
-    segments = [d.Segment(n, n, n + 0.5, f"src {n}") for n in range(1, 15)]
+    segments = [Segment(n, n, n + 0.5, f"src {n}") for n in range(1, 15)]
     batch1 = {"message": {"content": json.dumps({"segments": [{"id": n, "text": f"t{n}"} for n in range(1, 13)]})}}
     batch2 = {"message": {"content": json.dumps({"segments": [{"id": n, "text": f"t{n}"} for n in range(13, 15)]})}}
     fake = FakeOllama(THINK, batch1, batch2)
-    d.translate_segments(segments, "en", Settings(ollama_opener=fake))
+    translation.translate_segments(segments, "en", Settings(ollama_opener=fake))
     assert [s.target for s in segments] == [f"t{n}" for n in range(1, 15)]
     assert len(fake.chat_payloads) == 3
     assert fake.chat_payloads[0]["think"] is False
@@ -240,9 +241,9 @@ def test_file_mode_resets_thinking_on_next_batch_and_keeps_default_timeout():
 
 
 def test_parse_segment_translations_validates_and_strips():
-    batch = [d.Segment(1, 0.0, 1.0, "a"), d.Segment(2, 1.0, 2.0, "b")]
+    batch = [Segment(1, 0.0, 1.0, "a"), Segment(2, 1.0, 2.0, "b")]
     valid = json.dumps({"segments": [{"id": 1, "text": "  first  "}, {"id": 2, "text": "\tsecond\n"}]})
-    assert d.parse_segment_translations(valid, batch) == ["first", "second"]
+    assert translation.parse_segment_translations(valid, batch) == ["first", "second"]
 
     for payload, expected in (
         (json.dumps({"segments": [{"id": 1, "text": "only one"}]}), "segment count"),
@@ -250,13 +251,13 @@ def test_parse_segment_translations_validates_and_strips():
         (json.dumps({"segments": [{"id": True, "text": "a"}, {"id": 2, "text": "b"}]}), "segment id"),
         (json.dumps({"segments": [{"id": 2, "text": "a"}, {"id": 1, "text": "b"}]}), "segment id"),
         (json.dumps({"segments": [{"id": 1, "text": "   "}, {"id": 2, "text": "b"}]}), "empty or excessive text"),
-        (json.dumps({"segments": [{"id": 1, "text": "x" * (d.MAX_TEXT_CHARS + 1)}, {"id": 2, "text": "b"}]}), "empty or excessive text"),
+        (json.dumps({"segments": [{"id": 1, "text": "x" * (translation.MAX_TEXT_CHARS + 1)}, {"id": 2, "text": "b"}]}), "empty or excessive text"),
     ):
         with pytest.raises(ValueError, match=expected):
-            d.parse_segment_translations(payload, batch)
+            translation.parse_segment_translations(payload, batch)
 
 
-@pytest.mark.parametrize("bad_plain", ["   ", "", "x" * (d.MAX_TEXT_CHARS + 1)])
+@pytest.mark.parametrize("bad_plain", ["   ", "", "x" * (translation.MAX_TEXT_CHARS + 1)])
 def test_live_plain_retry_rejects_blank_or_oversized_text_as_chunk_error(bad_plain, caplog):
     fake = FakeOllama(REPEAT, reply(bad_plain, done_reason="stop"))
     engine = live.LiveEngine(Settings(ollama_opener=fake), "en", "zh")
@@ -287,6 +288,23 @@ def test_live_same_language_skips_ollama_except_chinese():
     fake_zh = FakeOllama(reply('{"text": " 軟體 "}', done_reason="stop"))
     assert live.LiveEngine(Settings(ollama_opener=fake_zh), "zh", "zh").translate("软件") == "軟體"
     assert len(fake_zh.chat_payloads) == 1
+
+
+def test_translation_code_lives_only_in_the_translation_module():
+    for name in ("TranslationAttempt", "request_translation", "parse_segment_translations", "translate_segments"):
+        assert getattr(translation, name).__module__ == "translation"
+    assert Segment.__module__ == "dubbing_common"
+    for name in (
+        "TranslationAttempt",
+        "request_translation",
+        "parse_segment_translations",
+        "REPEAT_RETRY_OPTIONS",
+        "TARGET_LANGUAGES",
+        "translation_payload",
+        "classify_ollama_error",
+        "answer_truncated",
+    ):
+        assert not hasattr(dubbing, name), f"dubbing should not expose {name}"
 
 
 def test_translation_module_does_not_import_dubbing():

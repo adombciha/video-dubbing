@@ -5,8 +5,8 @@ import gradio as gr
 import pytest
 
 import app
-from dubbing import Job, Segment, SpeechTimingError
-from dubbing_common import DubbingError, Settings
+from dubbing import Job, SpeechTimingError
+from dubbing_common import DubbingError, Segment, Settings
 
 
 @pytest.fixture

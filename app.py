@@ -15,9 +15,9 @@ from dubbing import (
     check_environment,
     prepare_video,
     render_job,
-    translate_segments,
 )
 from dubbing_common import DubbingError, Settings
+from translation import translate_segments
 
 CSS = """
 .gradio-container { max-width: 1080px !important; margin: auto; }
