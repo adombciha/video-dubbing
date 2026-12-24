@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import collections.abc
 import inspect
+import subprocess
+import sys
 import typing
 from pathlib import Path
 
@@ -141,3 +144,23 @@ def test_worker_annotations_are_not_evaluated_at_import():
     for fn in module_functions(cosyvoice_worker):
         assert fn.__annotations__, fn.__name__
         assert all(isinstance(value, str) for value in fn.__annotations__.values()), fn.__name__
+
+
+def test_worker_types_resolve_without_the_model_packages(tmp_path):
+    # Only the worker's own environment has these; annotating must not require them.
+    for name in ("torch", "torchaudio", "cosyvoice"):
+        (tmp_path / f"{name}.py").write_text(f'raise AssertionError("{name} imported")\n', encoding="utf-8")
+    root = Path(cosyvoice_worker.__file__).parent
+    code = (
+        f"import sys, typing; sys.path[:0] = [{str(tmp_path)!r}, {str(root)!r}]; "
+        "import cosyvoice_worker as w; "
+        "[typing.get_type_hints(f) for f in (w.synthesize, w.serve, w.main)]; "
+        "assert not {'torch', 'torchaudio', 'cosyvoice'} & sys.modules.keys()"
+    )
+    result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def test_worker_uses_syntax_the_python_310_environment_can_parse():
+    source = Path(cosyvoice_worker.__file__).read_text(encoding="utf-8")
+    ast.parse(source, filename="cosyvoice_worker.py", feature_version=(3, 10))
