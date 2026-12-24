@@ -24,6 +24,7 @@
 - `TranslationAttempt`、`request_translation`、`parse_segment_translations`、`translate_segments` 與常數 `MAX_TEXT_CHARS`、`REPEAT_RETRY_OPTIONS`、`TARGET_LANGUAGES` 從 `dubbing.py` 搬到 `translation.py`，`Segment` 搬到 `dubbing_common.py`。行為沒有改變（#1 決定 1，#1 到此完成）。
 - 共用模組 `cosyvoice_protocol.py`、`dubbing_common.py`、`translation.py` 補齊型別標註，行為沒有改變（#6 第 2 步的標註部分，尚未完成 #6：mypy 檢查與 strict 名單還沒加入）。
 - `cosyvoice_worker.py` 補齊型別標註，行為沒有改變（#6 第 3 步的第一個檔案，尚未完成 #6：`dubbing.py`、`live_bar.py` 的標註、mypy 檢查與 strict 名單還沒加入）。
+- `live_bar.py` 補齊型別標註，行為沒有改變（#6 第 3 步的第二個檔案，尚未完成 #6：`dubbing.py` 的標註、mypy 檢查與 strict 名單還沒加入）。
 
 ### Removed
 
@@ -45,3 +46,5 @@
 - 位置參數模式的測試換成「傳入位置參數會被拒絕」的測試，分段合併與沒有音訊這兩項檢查改走 `--serve`，`tests/test_dubbing.py` 的假 session 不再依賴 worker 的命令列格式。另新增測試：不指定模式會報錯，`--check` 不載入模型權重、失敗時不輸出協定訊息，與 `--serve` 並用時只做檢查。
 - 新增 `tests/test_annotations.py`，檢查這三個共用模組的函式都有完整標註、名稱可解析，且沒有缺型別參數的 `dict`、`list`、`tuple`、`Callable`。
 - `tests/test_annotations.py` 也檢查 `cosyvoice_worker.py`：標註完整、沒有缺型別參數的泛型、import 時不求值；另確認解析標註不需要 torch、torchaudio、cosyvoice，且原始碼能以 Python 3.10 語法解析。
+- `tests/test_annotations.py` 也檢查 `live_bar.py`，並新增測試檢查類別方法與巢狀函式的標註，以及 `LiveEngine`、`decode_audio`、`parse_config` 的型別。另外檢查 `create_app`、`run_engine` 等其餘函式的型別，並確認 `/` 路由沒有因此產生 response model。
+- `tests/test_live_bar.py` 新增兩項測試：第一則訊息是二進位資料時回報語言錯誤；沒有開啟過的 `LiveEngine` 關閉時不會連 Ollama。
