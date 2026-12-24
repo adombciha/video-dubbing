@@ -1,0 +1,79 @@
+"""Type-annotation checks for the shared protocol, common and translation modules."""
+
+from __future__ import annotations
+
+import collections.abc
+import inspect
+import typing
+from pathlib import Path
+
+import pytest
+
+import cosyvoice_protocol
+import dubbing_common
+import translation
+
+SHARED_MODULES = [cosyvoice_protocol, dubbing_common, translation]
+BARE_GENERICS = (dict, list, tuple, collections.abc.Callable, typing.Callable)
+
+
+def module_functions(module: object) -> list[object]:
+    return [
+        fn
+        for _, fn in inspect.getmembers(module, inspect.isfunction)
+        if fn.__module__ == module.__name__
+    ]
+
+
+def module_classes(module: object) -> list[type]:
+    return [
+        cls
+        for _, cls in inspect.getmembers(module, inspect.isclass)
+        if cls.__module__ == module.__name__
+    ]
+
+
+def has_bare_generic(hint: object) -> bool:
+    if hint in BARE_GENERICS:
+        return True
+    for arg in typing.get_args(hint):
+        if isinstance(arg, list):
+            continue
+        if has_bare_generic(arg):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("module", SHARED_MODULES, ids=lambda m: m.__name__)
+def test_shared_module_functions_are_fully_annotated(module):
+    missing = {}
+    for fn in module_functions(module):
+        expected = set(inspect.signature(fn).parameters) | {"return"}
+        hints = typing.get_type_hints(fn)
+        absent = sorted(expected - hints.keys())
+        if absent:
+            missing[fn.__name__] = absent
+    assert missing == {}
+
+
+@pytest.mark.parametrize("module", SHARED_MODULES, ids=lambda m: m.__name__)
+def test_shared_module_annotations_have_no_bare_generics(module):
+    bare = [
+        f"{owner.__name__}.{field}"
+        for owner in (*module_functions(module), *module_classes(module))
+        for field, hint in typing.get_type_hints(owner).items()
+        if has_bare_generic(hint)
+    ]
+    assert bare == []
+
+
+def test_protocol_annotations_describe_the_wire_helpers():
+    assert typing.get_type_hints(cosyvoice_protocol.parse_reply) == {
+        "line": str,
+        "return": str | None,
+    }
+    assert typing.get_type_hints(cosyvoice_protocol.read_request) == {
+        "line": str,
+        "return": Path,
+    }
+    assert typing.get_type_hints(cosyvoice_protocol.timed_phase)["path"] == Path | None
