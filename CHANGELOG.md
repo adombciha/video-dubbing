@@ -19,6 +19,7 @@
 - 回答是否被截斷（`done_reason` 為 `length`）只在 `dubbing.answer_truncated()` 一處判斷，即時字幕改用它，行為不變。影片配音現在把截斷的回答視為無效：即使 JSON 能解析也不套用，改用該批唯一的一次額外呼叫重試，重試仍被截斷就丟出 `DubbingError`（訊息含 `answer truncated`），不套用任何譯文（#1 決定 4，尚未完成 #1）。
 - 新增詞彙表 `GLOSSARY.md`，定義 Segment、Chunk、File mode、Live mode。即時字幕的翻譯失敗例外 `live_bar.SegmentTranslationError` 改名為 `live_bar.ChunkTranslationError`，行為不變（#1 決定 6，尚未完成 #1）。
 - 影片配音與即時字幕的翻譯請求改由 `dubbing.translation_payload()` 一處組出，兩種模式只在 `keep_alive`、`num_ctx`、`num_predict` 三個參數上不同。`Settings` 新增欄位 `ollama_opener`，預設為 `None`，此時 `ollama_request` 照舊使用 `urllib.request.urlopen`；這個欄位不參與 `Settings` 的比較與 `repr`。請求內容與重試行為都沒有改變（#1 決定 1 與 5，尚未完成 #1）。
+- 影片配音與即時字幕的翻譯請求、重試與截斷判斷改由 `dubbing.request_translation()` 處理，每次呼叫的內容用 `dubbing.TranslationAttempt` 描述。影片配音的回答檢查移到 `dubbing.parse_segment_translations()`。請求內容、呼叫次數、timeout 與錯誤訊息都沒有改變（#1 決定 1，尚未完成 #1）。
 
 ### Tests
 
@@ -30,3 +31,4 @@
 - 新增 `tests/fake_ollama.py` 的 `FakeOllama`，以 `Settings(ollama_opener=...)` 注入，不必再 patch 模組全域變數。影片配音與即時字幕各用它測三種情況：400 的 think 錯誤會關掉 `think` 重試、500 的重複輸出錯誤會重試、`done_reason` 為 `length` 的回答視為截斷。另有 `translation_payload` 兩種模式差異的測試，以及預設使用 `urllib.request.urlopen` 的測試。既有測試沒有修改。
 - 即時字幕的測試改用 `FakeOllama`，不再 patch `live_bar.ollama_request`。`FakeOllama` 新增可選參數 `ps_models`，用來設定 `/api/ps` 的回應。測試名稱與斷言都沒有改變（#1 決定 5，尚未完成 #1：`tests/test_dubbing.py` 留待下一次）。
 - 影片配音的翻譯測試（`tests/test_dubbing.py`）也改用 `FakeOllama`，不再 patch `dubbing.ollama_request`，並加上防止誤連真正 Ollama 的 autouse fixture。測試名稱與斷言都沒有改變（#1 決定 5 完成，尚未完成 #1：剩決定 1）。
+- 新增 `tests/test_translation.py`，用 `FakeOllama` 測 `request_translation` 的重試次數、think 退回、截斷與無效回答、`parse_segment_translations` 的檢查，以及即時字幕的錯誤類型與 `no_thinking` 是否記住。既有測試沒有修改。
