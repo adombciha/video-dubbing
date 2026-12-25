@@ -9,7 +9,7 @@ import sys
 import urllib.error
 import urllib.request
 import wave
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -570,6 +570,51 @@ def test_prepare_stages_original_and_saves_both_languages(monkeypatch, tmp_path)
     assert job.video != original and job.video.read_bytes() == original.read_bytes()
     assert (job.source_language, job.target_language) == ("zh", "en")
     assert json.loads((job.folder / "job.json").read_text())["segments"][0]["target"] == "Hello"
+
+
+def test_prepare_translation_failure_keeps_the_recognized_job(monkeypatch, tmp_path):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    transcript = [{"id": n, "start": float(n), "end": n + 0.5, "source": f"第 {n} 句"} for n in range(1, 14)]
+    fake = FakeOllama(translation_response([{"id": n, "text": f"Line {n}"} for n in range(1, 13)]),
+                      (500, "model runner stopped"))
+    settings = replace(Settings(), output_root=tmp_path / "jobs", ollama_opener=fake)
+    monkeypatch.setattr(d, "probe_video", lambda *args: 20)
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            d.atomic_json(Path(command[4]), transcript)
+        else:
+            Path(command[-1]).write_bytes(b"audio")
+
+    monkeypatch.setattr(d, "run_command", run)
+    with pytest.raises(d.TranslationStepError, match="model runner stopped") as exc:
+        d.prepare_video(str(original), "中文 → 英文", settings)
+    job = exc.value.job
+    sources = [item["source"] for item in transcript]
+    targets = [f"Line {n}" for n in range(1, 13)] + [""]
+    assert [segment.source for segment in job.segments] == sources
+    assert [segment.target for segment in job.segments] == targets
+    saved = json.loads((job.folder / "job.json").read_text(encoding="utf-8"))
+    assert [segment["source"] for segment in saved["segments"]] == sources
+    assert [segment["target"] for segment in saved["segments"]] == targets
+    assert set(saved) == {field.name for field in fields(d.Job)}
+
+
+def test_prepare_recognition_failure_carries_no_job(monkeypatch, tmp_path):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    settings = replace(Settings(), output_root=tmp_path / "jobs")
+    monkeypatch.setattr(d, "probe_video", lambda *args: 4)
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            raise DubbingError("asr broke")
+
+    monkeypatch.setattr(d, "run_command", run)
+    with pytest.raises(DubbingError, match="asr broke") as exc:
+        d.prepare_video(str(original), "中文 → 英文", settings)
+    assert not isinstance(exc.value, d.TranslationStepError)
 
 
 def test_render_outputs_and_keeps_original_untouched(monkeypatch, job, tmp_path, fake_cosyvoice_session):

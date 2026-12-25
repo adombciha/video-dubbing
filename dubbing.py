@@ -58,6 +58,14 @@ class Job:
         atomic_json(self.folder / "job.json", payload)
 
 
+class TranslationStepError(DubbingError):
+    """Recognition succeeded but translation failed; job keeps the recognized segments."""
+
+    def __init__(self, message: str, job: Job) -> None:
+        super().__init__(message)
+        self.job = job
+
+
 def atomic_json(path: Path, value: object) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -278,7 +286,12 @@ def prepare_video(
     job = Job(folder, local_video, audio, duration, source_language, target_language, segments)
     job.save()
     progress(0.55, "翻譯逐句內容")
-    translate_segments(segments, target_language, settings, lambda fraction, desc: progress(0.55 + fraction * 0.4, desc))
+    try:
+        translate_segments(segments, target_language, settings,
+                           lambda fraction, desc: progress(0.55 + fraction * 0.4, desc))
+    except DubbingError as exc:
+        job.save()  # keep the batches translated before the failure
+        raise TranslationStepError(str(exc), job) from exc
     job.save()
     progress(1, "辨識與翻譯完成，請校對文字")
     return job
