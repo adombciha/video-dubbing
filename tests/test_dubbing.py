@@ -617,6 +617,69 @@ def test_prepare_recognition_failure_carries_no_job(monkeypatch, tmp_path):
     assert not isinstance(exc.value, d.TranslationStepError)
 
 
+@pytest.mark.parametrize(
+    ("opener_factory", "match"),
+    [
+        (lambda: Mock(side_effect=OSError("connection refused")), "connection refused"),
+        (lambda: Mock(side_effect=TimeoutError("timed out")), "timed out"),
+        (lambda: FakeOllama({"message": {"content": "not json"}}, {"message": {"content": "still not json"}}),
+         "翻譯回傳缺段、重複或格式錯誤"),
+        (lambda: FakeOllama({"done_reason": "length", "message": {"content": "{}"}},
+                            {"done_reason": "length", "message": {"content": "{}"}}),
+         "answer truncated"),
+    ],
+    ids=["connection-refused", "timeout", "two-invalid-json", "two-truncated"],
+)
+def test_prepare_first_batch_translation_failure_keeps_blank_targets(monkeypatch, tmp_path, opener_factory, match):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    transcript = [
+        {"id": 1, "start": 0.5, "end": 1.5, "source": "第一句"},
+        {"id": 2, "start": 2.0, "end": 3.0, "source": "第二句"},
+    ]
+    settings = replace(Settings(), output_root=tmp_path / "jobs", ollama_opener=opener_factory())
+    monkeypatch.setattr(d, "probe_video", lambda *args: 4)
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            d.atomic_json(Path(command[4]), transcript)
+        else:
+            Path(command[-1]).write_bytes(b"audio")
+
+    monkeypatch.setattr(d, "run_command", run)
+    with pytest.raises(d.TranslationStepError, match=match) as exc:
+        d.prepare_video(str(original), "中文 → 英文", settings)
+    assert isinstance(exc.value.__cause__, DubbingError)
+    job = exc.value.job
+    assert [(s.source, s.target) for s in job.segments] == [("第一句", ""), ("第二句", "")]
+    saved = json.loads((job.folder / "job.json").read_text(encoding="utf-8"))
+    assert [(s["source"], s["target"]) for s in saved["segments"]] == [("第一句", ""), ("第二句", "")]
+
+
+@pytest.mark.parametrize("stage", ["probe", "ffmpeg", "empty-transcript"])
+def test_prepare_pre_translation_failures_never_raise_translation_step_error(monkeypatch, tmp_path, stage):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    settings = replace(Settings(), output_root=tmp_path / "jobs")
+    if stage == "probe":
+        monkeypatch.setattr(d, "probe_video", Mock(side_effect=DubbingError("probe broke")))
+    else:
+        monkeypatch.setattr(d, "probe_video", lambda *args: 4)
+
+    def run(command, **kwargs):
+        if "transcribe" not in command:
+            if stage == "ffmpeg":
+                raise DubbingError("ffmpeg broke")
+            Path(command[-1]).write_bytes(b"audio")
+        else:
+            d.atomic_json(Path(command[4]), [])
+
+    monkeypatch.setattr(d, "run_command", run)
+    with pytest.raises(DubbingError) as exc:
+        d.prepare_video(str(original), "中文 → 英文", settings)
+    assert not isinstance(exc.value, d.TranslationStepError)
+
+
 def test_render_outputs_and_keeps_original_untouched(monkeypatch, job, tmp_path, fake_cosyvoice_session):
     model = tmp_path / "model"
     model.mkdir()
