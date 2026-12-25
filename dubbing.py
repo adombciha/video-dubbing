@@ -264,8 +264,10 @@ def prepare_video(
     shutil.copyfile(source, local_video)
     audio = folder / "original.wav"
     progress(0.05, "擷取音訊")
+    # WAV has no timestamps, so pad leading/internal audio gaps with silence to stay aligned with video.
     run_command([settings.ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(local_video),
-                 "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)])
+                 "-map", "0:a:0", "-vn", "-af", "aresample=async=1:first_pts=0",
+                 "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(audio)])
     progress(0.15, "辨識語音；第一次可能較久")
     transcript = folder / "transcript.json"
     run_command([sys.executable, str(Path(__file__).resolve()), "transcribe", str(audio), str(transcript),
