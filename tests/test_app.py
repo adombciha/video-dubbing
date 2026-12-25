@@ -1,4 +1,6 @@
+import errno
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -274,3 +276,85 @@ def test_prepare_recognition_failure_through_pipeline_clears_job_and_raises_erro
     assert failed[0] is None and failed[1] == [] and "asr broke" in failed[2]
     with pytest.raises(gr.Error, match="asr broke"):
         next(generator)
+
+
+def test_prepare_disk_full_replaces_the_progress_status(monkeypatch, demo):
+    def fail(*args):
+        raise OSError(errno.ENOSPC, "No space left on device", "/secret/job.json")
+
+    monkeypatch.setattr(app, "prepare_video", fail)
+    generator = handler(demo, "prepare")("video.mp4", "中文 → 英文")
+    assert next(generator)[0] is None
+    failed = next(generator)
+    assert failed[0] is None
+    assert failed[1] == []
+    assert failed[3:] == (None,) * 4
+    assert "處理失敗" in failed[2] and "磁碟空間不足" in failed[2]
+    assert "/secret" not in failed[2]
+    with pytest.raises(gr.Error) as caught:
+        next(generator)
+    assert caught.value.message == failed[2].removeprefix("處理失敗：")
+
+
+def test_retranslate_disk_full_keeps_the_job_and_edits(monkeypatch, tmp_path):
+    job, retranslate = retranslate_with(tmp_path, FakeOllama())
+
+    def fail(*args):
+        raise OSError(errno.ENOSPC, "No space left on device", "/secret/job.json")
+
+    monkeypatch.setattr(dubbing, "atomic_json", fail)
+    with pytest.raises(gr.Error, match="磁碟空間不足"):
+        retranslate(lambda *_: None)
+    assert len(job.segments) == 1
+    assert job.segments[0].source == "修正後的原文"
+    assert job.segments[0].target == "Old translation"
+
+
+def test_render_disk_full_keeps_the_job(monkeypatch, demo, tmp_path):
+    job = Job(tmp_path, tmp_path / "original.mp4", tmp_path / "original.wav", 4, "zh", "en",
+              [Segment(1, 0, 3, "原文", "Old translation")])
+    rows = app.table_rows(job)
+
+    def fail(*args):
+        raise OSError(errno.ENOSPC, "No space left on device", "/secret/job.json")
+
+    monkeypatch.setattr(app, "render_job", fail)
+    with pytest.raises(gr.Error, match="磁碟空間不足"):
+        handler(demo, "render")(job, rows, None)
+    assert job.segments == [Segment(1, 0, 3, "原文", "Old translation")]
+
+
+@pytest.mark.parametrize("exc,expected_detail", [
+    (PermissionError(errno.EACCES, "Permission denied", "/secret/job.json"), "Permission denied"),
+    (shutil.SameFileError("'/secret/a' and '/secret/a' are the same file"), "SameFileError"),
+])
+def test_file_errors_show_the_reason_without_the_path(monkeypatch, demo, tmp_path, exc, expected_detail):
+    def fail(*args):
+        raise exc
+
+    monkeypatch.setattr(app, "prepare_video", fail)
+    generator = handler(demo, "prepare")("video.mp4", "中文 → 英文")
+    assert next(generator)[0] is None
+    failed = next(generator)
+    assert "無法讀寫檔案" in failed[2] and expected_detail in failed[2]
+    assert "/secret" not in failed[2]
+    with pytest.raises(gr.Error) as caught:
+        next(generator)
+    assert "無法讀寫檔案" in caught.value.message and expected_detail in caught.value.message
+    assert "/secret" not in caught.value.message
+
+    job, retranslate = retranslate_with(tmp_path, FakeOllama())
+    monkeypatch.setattr(dubbing, "atomic_json", fail)
+    with pytest.raises(gr.Error) as caught:
+        retranslate(lambda *_: None)
+    assert "無法讀寫檔案" in caught.value.message and expected_detail in caught.value.message
+    assert "/secret" not in caught.value.message
+
+    render_job_obj = Job(tmp_path, tmp_path / "original.mp4", tmp_path / "original.wav", 4, "zh", "en",
+                         [Segment(1, 0, 3, "原文", "Old translation")])
+    rows = app.table_rows(render_job_obj)
+    monkeypatch.setattr(app, "render_job", fail)
+    with pytest.raises(gr.Error) as caught:
+        handler(demo, "render")(render_job_obj, rows, None)
+    assert "無法讀寫檔案" in caught.value.message and expected_detail in caught.value.message
+    assert "/secret" not in caught.value.message

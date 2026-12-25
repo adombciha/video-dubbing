@@ -1,6 +1,7 @@
 """Traditional Chinese UI for the local dubbing workflow."""
 
 import argparse
+import errno
 import os
 from pathlib import Path
 
@@ -38,6 +39,16 @@ def table_rows(job):
     return [[str(s.id), f"{s.start:.2f}–{s.end:.2f} 秒", s.source, s.target] for s in job.segments]
 
 
+def error_message(exc: Exception) -> str:
+    """Text for the page; file errors omit the path because the page may be open to the LAN."""
+    if not isinstance(exc, OSError):
+        return str(exc)
+    if exc.errno == errno.ENOSPC:
+        return ("磁碟空間不足。請手動刪除工作資料夾（預設 data/jobs，或 DUBBING_OUTPUT_DIR 指定的位置）"
+                "中不需要的舊工作，再重試。")
+    return f"無法讀寫檔案：{exc.strerror or type(exc).__name__}"
+
+
 def build_app(settings=None):
     settings = settings or Settings.from_env()
 
@@ -57,9 +68,10 @@ def build_app(settings=None):
                 "辨識完成，但翻譯失敗。排除問題後，按「依修正原文重新翻譯」即可，不必重新上傳。\n"
                 f"原因：{exc}"
             ), None, None, None, None
-        except DubbingError as exc:
-            yield None, [], f"處理失敗：{exc}", None, None, None, None
-            raise gr.Error(str(exc)) from exc
+        except (DubbingError, OSError) as exc:
+            message = error_message(exc)
+            yield None, [], f"處理失敗：{message}", None, None, None, None
+            raise gr.Error(message) from exc
 
     def retranslate(job, rows, progress=PROGRESS):
         if job is None:
@@ -69,8 +81,8 @@ def build_app(settings=None):
             translate_segments(job.segments, job.target_language, settings, progress)
             job.save()
             return job, table_rows(job), "已依修正後的原文重新翻譯，請再次校對。"
-        except DubbingError as exc:
-            raise gr.Error(str(exc)) from exc
+        except (DubbingError, OSError) as exc:
+            raise gr.Error(error_message(exc)) from exc
 
     def render(job, rows, reference, progress=PROGRESS):
         if job is None:
@@ -86,8 +98,8 @@ def build_app(settings=None):
             return job, table_rows(job), str(video), str(video), str(translated), str(source), status
         except SpeechTimingError as exc:
             return job, table_rows(job), None, None, None, None, str(exc)
-        except DubbingError as exc:
-            raise gr.Error(str(exc)) from exc
+        except (DubbingError, OSError) as exc:
+            raise gr.Error(error_message(exc)) from exc
 
     with gr.Blocks(title="地端影片配音", analytics_enabled=False) as demo:
         job = gr.State(None)
