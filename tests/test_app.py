@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import http.client
 import json
 import shutil
 import sys
@@ -394,6 +395,27 @@ def test_prepare_translation_failure_shows_the_source_text_and_next_step(monkeyp
     assert [row[2:] for row in rows] == [["第一句", ""], ["第二句", ""]]
     assert outputs == [None] * 4
     assert "model runner stopped" in status and "依修正原文重新翻譯" in status
+
+
+def test_prepare_keeps_recognized_text_when_ollama_drops_mid_answer(monkeypatch, tmp_path):
+    def drop(*args, **kwargs):
+        raise http.client.IncompleteRead(b"x", 9)
+
+    _, prepare, _ = app_with_fake_media(monkeypatch, tmp_path, drop)
+    job, rows, status, *outputs = prepare()
+    assert job is not None
+    assert [row[2:] for row in rows] == [["第一句", ""], ["第二句", ""]]
+    assert outputs == [None] * 4
+    assert "IncompleteRead" in status and "依修正原文重新翻譯" in status
+
+
+def test_environment_check_reports_a_malformed_ollama_url(monkeypatch, tmp_path):
+    monkeypatch.setattr(dubbing, "run_command", lambda *args, **kwargs: "ok")
+    settings = Settings(ollama_url="http://localhost：11434", whisper_model=str(tmp_path),
+                        cosyvoice_root=tmp_path, cosyvoice_model=tmp_path)
+    name, ready, detail = dubbing.check_environment(settings)[-1]
+    assert (name, ready) == ("Ollama", False)
+    assert "OLLAMA_URL" in detail
 
 
 def test_retranslate_after_failed_prepare_does_not_recognize_again(monkeypatch, tmp_path):

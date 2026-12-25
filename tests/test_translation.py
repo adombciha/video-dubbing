@@ -1,11 +1,14 @@
+import http.client
+import io
 import json
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -364,3 +367,42 @@ def test_file_mode_japanese_reports_progress_and_keeps_earlier_batches_on_failur
     system, user = (message["content"] for message in fake.chat_payloads[0]["messages"])
     assert "自然な話し言葉の日本語" in system
     assert json.loads(user)[0] == {"id": 1, "text": "src 1", "seconds": 0.5, "max_characters": 2}
+
+
+def truncated_body_case():
+    opener = MagicMock()
+    error = http.client.IncompleteRead(b"x", 9)
+    opener.return_value.__enter__.return_value.read.side_effect = error
+    return opener, error
+
+
+@pytest.mark.parametrize("opener, error", [
+    truncated_body_case(),
+    *((Mock(side_effect=error), error) for error in (
+        http.client.BadStatusLine("SSH-2.0"), http.client.InvalidURL("nonnumeric port: '1143a'"))),
+], ids=["IncompleteRead", "BadStatusLine", "InvalidURL"])
+def test_ollama_request_wraps_broken_http_replies(opener, error):
+    with pytest.raises(DubbingError, match="Ollama 請求失敗") as exc:
+        translation.ollama_request(Settings(ollama_opener=opener), "/api/tags")
+    assert exc.value.__cause__ is error
+    assert translation.classify_ollama_error(exc.value) is None
+
+
+@pytest.mark.parametrize("url", ["http://localhost：11434", "http://[::1:11434"])
+def test_ollama_request_rejects_unparsable_urls_before_opener(url):
+    fake = FakeOllama()
+    with pytest.raises(DubbingError, match="OLLAMA_URL"):
+        translation.ollama_request(Settings(ollama_url=url, ollama_opener=fake), "/api/tags")
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("read_error", [http.client.IncompleteRead(b"x", 9), ConnectionResetError("reset")])
+def test_ollama_http_error_with_unreadable_body_keeps_the_status(read_error):
+    class Body(io.BytesIO):
+        def read(self, *args):
+            raise read_error
+
+    error = urllib.error.HTTPError("http://ollama", 500, "Server Error", None, Body())
+    with pytest.raises(DubbingError, match="HTTP 500.*Server Error") as exc:
+        translation.ollama_request(Settings(ollama_opener=Mock(side_effect=error)), "/api/tags")
+    assert exc.value.__cause__ is error

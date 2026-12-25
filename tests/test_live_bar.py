@@ -1,4 +1,5 @@
 import asyncio
+import http.client
 import json
 import shutil
 import socket
@@ -662,3 +663,12 @@ def test_missing_opener_is_refused_before_reaching_real_urlopen():
     engine = live.LiveEngine(Settings(), "en", "zh")
     with pytest.raises(AssertionError, match="real urllib.request.urlopen"):
         engine.translate("Hello")
+
+
+def test_live_translate_reports_a_dropped_reply_as_dubbing_error():
+    opener = Mock(side_effect=http.client.IncompleteRead(b"x", 9))
+    engine = live.LiveEngine(Settings(ollama_opener=opener), "en", "zh")
+    with pytest.raises(DubbingError):
+        engine.translate("Hello")
+    engine.ollama_loaded = True
+    engine.close()

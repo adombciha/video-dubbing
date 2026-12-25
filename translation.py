@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import urllib.error
@@ -19,7 +20,10 @@ TARGET_LANGUAGES = {"en": "natural spoken English", "zh": "自然口語的繁體
 
 
 def ollama_request(settings: Settings, endpoint: str, payload: dict[str, Any] | None = None, timeout: float = 180) -> Any:
-    parsed = urllib.parse.urlsplit(settings.ollama_url)
+    try:
+        parsed = urllib.parse.urlsplit(settings.ollama_url)
+    except ValueError as exc:
+        raise DubbingError("OLLAMA_URL 必須是有效的 HTTP 或 HTTPS 位址。") from exc
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.query or parsed.fragment:
         raise DubbingError("OLLAMA_URL 必須是有效的 HTTP 或 HTTPS 位址。")
     request = urllib.request.Request(
@@ -32,9 +36,12 @@ def ollama_request(settings: Settings, endpoint: str, payload: dict[str, Any] | 
             return json.load(response)
     except urllib.error.HTTPError as exc:
         with exc:
-            detail = exc.read(2048).decode("utf-8", errors="replace").strip()
+            try:
+                detail = exc.read(2048).decode("utf-8", errors="replace").strip()
+            except (OSError, http.client.HTTPException):
+                detail = ""  # the status code is still worth reporting
         raise DubbingError(f"Ollama HTTP {exc.code}（{settings.ollama_url}）：{detail or exc.reason}") from exc
-    except (OSError, ValueError, urllib.error.URLError) as exc:
+    except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as exc:
         raise DubbingError(f"Ollama 請求失敗（{settings.ollama_url}）：{exc}") from exc
 
 
