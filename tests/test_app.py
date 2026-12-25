@@ -6,6 +6,7 @@ import gradio as gr
 import pytest
 
 import app
+import dubbing
 from dubbing import Job, SpeechTimingError
 from dubbing_common import DubbingError, Segment, Settings
 from fake_ollama import FakeOllama
@@ -140,3 +141,136 @@ def test_retranslate_shows_ollama_failure_and_keeps_the_old_translation(tmp_path
     with pytest.raises(gr.Error, match="model runner stopped"):
         retranslate(lambda *_: None)
     assert job.segments[0].target == "Old translation"
+
+
+def app_with_fake_media(monkeypatch, tmp_path, fake):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if "transcribe" in command:
+            dubbing.atomic_json(Path(command[4]), [
+                {"id": 1, "start": 0.5, "end": 1.5, "source": "第一句"},
+                {"id": 2, "start": 2.0, "end": 3.0, "source": "第二句"},
+            ])
+        else:
+            Path(command[-1]).write_bytes(b"audio")
+
+    monkeypatch.setattr(dubbing, "probe_video", lambda *args: 4)
+    monkeypatch.setattr(dubbing, "run_command", run)
+    demo = app.build_app(Settings(output_root=tmp_path / "jobs", ollama_opener=fake))
+    prepare = handler(demo, "prepare")
+    return demo, lambda: list(prepare(str(original), "中文 → 英文", lambda *_: None))[-1], commands
+
+
+def test_prepare_translation_failure_shows_the_source_text_and_next_step(monkeypatch, tmp_path):
+    _, prepare, _ = app_with_fake_media(monkeypatch, tmp_path, FakeOllama((500, "model runner stopped")))
+    job, rows, status, *outputs = prepare()
+    assert job is not None
+    assert [row[2:] for row in rows] == [["第一句", ""], ["第二句", ""]]
+    assert outputs == [None] * 4
+    assert "model runner stopped" in status and "依修正原文重新翻譯" in status
+
+
+def test_retranslate_after_failed_prepare_does_not_recognize_again(monkeypatch, tmp_path):
+    content = json.dumps({"segments": [{"id": 1, "text": "First"}, {"id": 2, "text": "Second"}]})
+    fake = FakeOllama((500, "model runner stopped"), {"message": {"content": content}})
+    demo, prepare, commands = app_with_fake_media(monkeypatch, tmp_path, fake)
+    job, rows, *_ = prepare()
+    recorded = len(commands)
+    output = handler(demo, "retranslate")(job, rows, lambda *_: None)
+    assert [row[3] for row in output[1]] == ["First", "Second"]
+    saved = json.loads((job.folder / "job.json").read_text(encoding="utf-8"))
+    assert [segment["target"] for segment in saved["segments"]] == ["First", "Second"]
+    assert len(commands) == recorded
+
+
+def test_render_after_failed_prepare_still_requires_translations(monkeypatch, tmp_path):
+    demo, prepare, _ = app_with_fake_media(monkeypatch, tmp_path, FakeOllama((500, "model runner stopped")))
+    job, rows, *_ = prepare()
+    with pytest.raises(gr.Error, match="請先完成所有段落的譯文"):
+        handler(demo, "render")(job, rows, None, lambda *_: None)
+
+
+def test_prepare_partial_translation_failure_keeps_finished_batches_and_blocks_render(monkeypatch, tmp_path):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    transcript = [{"id": n, "start": float(n), "end": n + 0.5, "source": f"第 {n} 句"} for n in range(1, 14)]
+    first_batch = json.dumps({"segments": [{"id": n, "text": f"Line {n}"} for n in range(1, 13)]})
+    fake = FakeOllama(
+        {"message": {"content": first_batch}},
+        {"message": {"content": "invalid"}},
+        {"message": {"content": "still invalid"}},
+    )
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            dubbing.atomic_json(Path(command[4]), transcript)
+        else:
+            Path(command[-1]).write_bytes(b"audio")
+
+    monkeypatch.setattr(dubbing, "probe_video", lambda *args: 20)
+    monkeypatch.setattr(dubbing, "run_command", run)
+    demo = app.build_app(Settings(output_root=tmp_path / "jobs", ollama_opener=fake))
+    yields = list(handler(demo, "prepare")(str(original), "中文 → 英文", lambda *_: None))
+    assert len(yields) == 2
+    assert yields[0][0] is None and yields[0][1] == []
+    job, rows, status, *outputs = yields[-1]
+    assert job is not None
+    assert [row[3] for row in rows] == [f"Line {n}" for n in range(1, 13)] + [""]
+    assert outputs == [None] * 4
+    assert "依修正原文重新翻譯" in status
+    with pytest.raises(gr.Error, match="請先完成所有段落的譯文"):
+        handler(demo, "render")(job, rows, None, lambda *_: None)
+
+
+def test_retranslate_after_failed_prepare_allows_source_edits_and_retries_after_outage(monkeypatch, tmp_path):
+    content = json.dumps({"segments": [{"id": 1, "text": "Fixed first"}, {"id": 2, "text": "Second"}]})
+    fake = FakeOllama(
+        (500, "model runner stopped"),
+        (500, "still down"),
+        {"message": {"content": content}},
+    )
+    demo, prepare, commands = app_with_fake_media(monkeypatch, tmp_path, fake)
+    job, rows, *_ = prepare()
+    recorded = len(commands)
+    edited_rows = [list(row) for row in rows]
+    edited_rows[0][2] = "修正後的第一句"
+
+    retranslate = handler(demo, "retranslate")
+    with pytest.raises(gr.Error, match="still down"):
+        retranslate(job, edited_rows, lambda *_: None)
+    assert job.segments[0].source == "修正後的第一句"
+    assert [segment.target for segment in job.segments] == ["", ""]
+
+    output = retranslate(job, edited_rows, lambda *_: None)
+    assert json.loads(fake.chat_payloads[-1]["messages"][1]["content"])[0]["text"] == "修正後的第一句"
+    assert [row[2:] for row in output[1]] == [["修正後的第一句", "Fixed first"], ["第二句", "Second"]]
+    saved = json.loads((job.folder / "job.json").read_text(encoding="utf-8"))
+    assert [(s["source"], s["target"]) for s in saved["segments"]] == [
+        ("修正後的第一句", "Fixed first"),
+        ("第二句", "Second"),
+    ]
+    assert len(commands) == recorded
+
+
+def test_prepare_recognition_failure_through_pipeline_clears_job_and_raises_error(monkeypatch, tmp_path):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            raise DubbingError("asr broke")
+        Path(command[-1]).write_bytes(b"audio")
+
+    monkeypatch.setattr(dubbing, "probe_video", lambda *args: 4)
+    monkeypatch.setattr(dubbing, "run_command", run)
+    demo = app.build_app(Settings(output_root=tmp_path / "jobs"))
+    generator = handler(demo, "prepare")(str(original), "中文 → 英文", lambda *_: None)
+    assert next(generator)[0] is None
+    failed = next(generator)
+    assert failed[0] is None and failed[1] == [] and "asr broke" in failed[2]
+    with pytest.raises(gr.Error, match="asr broke"):
+        next(generator)

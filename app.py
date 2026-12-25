@@ -11,6 +11,7 @@ import gradio as gr
 from dubbing import (
     DIRECTIONS,
     SpeechTimingError,
+    TranslationStepError,
     apply_edits,
     check_environment,
     prepare_video,
@@ -51,6 +52,11 @@ def build_app(settings=None):
         try:
             job = prepare_video(video, direction, settings, progress)
             yield job, table_rows(job), "辨識與翻譯完成。請校對產品名稱、數字及譯文，再產生配音。", None, None, None, None
+        except TranslationStepError as exc:
+            yield exc.job, table_rows(exc.job), (
+                "辨識完成，但翻譯失敗。排除問題後，按「依修正原文重新翻譯」即可，不必重新上傳。\n"
+                f"原因：{exc}"
+            ), None, None, None, None
         except DubbingError as exc:
             yield None, [], f"處理失敗：{exc}", None, None, None, None
             raise gr.Error(str(exc)) from exc
