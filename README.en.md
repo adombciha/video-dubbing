@@ -112,7 +112,7 @@ Keep the app running while you use it and press `Ctrl+C` to stop it. Run `./star
 Open `http://127.0.0.1:7860` on your computer and follow these steps.
 
 1. Upload an MP4, MOV, M4V, MKV, WebM, or AVI file, choose a translation direction, and click **Recognize and Translate** (`辨識與翻譯`).
-2. Review the source text and translation. After editing the source text, you can click **Retranslate from Edited Source Text** (`依修正原文重新翻譯`) to replace the current translation.
+2. Review the source text and translation. After editing the source text, you can click **Retranslate from Edited Source Text** (`依修正原文重新翻譯`) to replace the current translation. When retranslation succeeds, the previous dubbing preview and downloads on the page are cleared so you can generate the dubbed video again; earlier output files remain in the job directory.
 3. By default, the app takes up to 12 seconds from the first speech segment as a voice reference. If that segment is under 3 seconds, noisy, or has long pauses, upload a clean 3–15-second speech sample. Use your own voice or material you are authorized to use.
 4. Click **Generate Dubbed Video** (`產生配音影片`). The app measures the duration of the synthesized speech. If any segments run long, it asks Gemma to shorten them and regenerates only those segments, for up to two automatic rounds. When it succeeds, the review table shows the translation actually used. Review it again. If segments still run long, the app shows which segments need manual edits and their durations in seconds.
 5. Preview or download the MP4, translated SRT, and source SRT. Subtitles are provided as separate SRT files without being burned into the video.
