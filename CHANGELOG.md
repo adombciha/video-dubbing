@@ -31,6 +31,10 @@
 
 - 移除 `cosyvoice_worker.py` 的一次性模式，也就是位置參數 `request`。現在傳入它會得到參數錯誤。`--serve` 與 `--check` 沒有改變（#2 決定 2，#2 到此完成）。
 
+### Fixed
+
+- 影片的聲音比畫面晚開始時，擷取音訊會保留開頭的時間差，辨識時間、字幕與配音不再整段提早。音軌中間的空檔也會補上靜音。
+
 ### Tests
 
 - 新增 `answer_truncated` 的判斷測試、影片配音遇到截斷回答時重試一次的測試（含 JSON 可解析的情況）、連續兩次截斷時丟出 `DubbingError` 且不套用譯文的測試，以及即時字幕拒絕截斷結構化回答的測試。
@@ -50,3 +54,4 @@
 - `tests/test_annotations.py` 也檢查 `live_bar.py`，並新增測試檢查類別方法與巢狀函式的標註，以及 `LiveEngine`、`decode_audio`、`parse_config` 的型別。另外檢查 `create_app`、`run_engine` 等其餘函式的型別，並確認 `/` 路由沒有因此產生 response model。
 - `tests/test_live_bar.py` 新增兩項測試：第一則訊息是二進位資料時回報語言錯誤；沒有開啟過的 `LiveEngine` 關閉時不會連 Ollama。
 - `tests/test_annotations.py` 也檢查 `dubbing.py`，並新增測試檢查介面與即時字幕會用到的函式、`CosyVoiceSession` 及其他函式的型別，另用幾個實際回傳值核對標註。
+- 新增音訊擷取的時間對齊測試：一項不需 ffmpeg，檢查擷取指令帶有 `aresample=async=1:first_pts=0`；其餘用真的 ffmpeg，檢查音軌晚開始、提早結束、中間有空檔，以及整個檔案起始時間有偏移時，擷取出的長度與聲音位置。
