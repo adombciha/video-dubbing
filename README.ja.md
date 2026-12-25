@@ -162,6 +162,8 @@ NAT モードでは、Windows から `localhost` 経由で WSL 上のページ�
 ./start.sh --ssl-certfile /path/to/cert.pem --ssl-keyfile /path/to/key.pem
 ```
 
+自己署名証明書も使用できます。証明書を信頼していない端末では、ブラウザーに警告が表示されます。
+
 現在は標準のカメラアプリで録画した動画をアップロードする方式です。Safari のページ内からカメラへのアクセスを要求することはなく、ネイティブアプリや PWA としても提供していません。
 
 ## 6. 3 言語対応のリアルタイム字幕バー（Windows Chrome）

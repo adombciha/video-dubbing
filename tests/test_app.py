@@ -339,6 +339,36 @@ def test_startup_keeps_service_local_and_sharing_disabled(monkeypatch, demo):
     assert calls[0]["auth"] is None
 
 
+def test_https_startup_skips_certificate_check_for_gradio_self_request(monkeypatch, demo, tmp_path):
+    calls = []
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    monkeypatch.setattr(app, "build_app", lambda: demo)
+    monkeypatch.setattr(demo, "launch", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(sys, "argv", ["app.py", "--ssl-certfile", str(cert), "--ssl-keyfile", str(key)])
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    app.main()
+    assert calls[0]["ssl_certfile"] == str(cert)
+    assert calls[0]["ssl_keyfile"] == str(key)
+    assert calls[0].get("ssl_verify") is False
+    assert calls[0]["share"] is False
+
+
+@pytest.mark.parametrize("flag", ["--ssl-certfile", "--ssl-keyfile"])
+def test_https_startup_requires_certificate_and_key_together(monkeypatch, demo, tmp_path, flag):
+    calls = []
+    monkeypatch.setattr(app, "build_app", lambda: demo)
+    monkeypatch.setattr(demo, "launch", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(sys, "argv", ["app.py", flag, str(tmp_path / "only.pem")])
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        app.main()
+    assert exc.value.code == 2
+    assert calls == []
+
+
 def retranslate_with(tmp_path, fake):
     job = Job(tmp_path, tmp_path / "original.mp4", tmp_path / "original.wav", 4, "zh", "en",
               [Segment(1, 0, 3, "原文", "Old translation")])

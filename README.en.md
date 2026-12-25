@@ -160,6 +160,8 @@ Set `DUBBING_USERNAME` and `DUBBING_PASSWORD` if you need sign-in. Avoid public 
 ./start.sh --ssl-certfile /path/to/cert.pem --ssl-keyfile /path/to/key.pem
 ```
 
+A self-signed certificate works; the browser still shows a security warning on devices that do not trust it.
+
 Record videos in the native Camera app and then upload them. The Safari workflow uses file uploads without needing in-page camera access. The app is available on iPhone through the browser, with no native app or PWA package.
 
 ## 6. Live trilingual caption bar (Windows Chrome)

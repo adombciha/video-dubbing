@@ -160,6 +160,8 @@ NAT 模式下，Windows 能透過 `localhost` 開啟 WSL 網頁，不代表手�
 ./start.sh --ssl-certfile /path/to/cert.pem --ssl-keyfile /path/to/key.pem
 ```
 
+可以使用自簽憑證；瀏覽器所在的裝置若未信任該憑證，仍會顯示安全警告。
+
 目前使用原生相機錄影後上傳，不要求 Safari 在網頁內存取相機，也未包裝成原生 App 或 PWA。
 
 ## 6. 即時三語字幕列（Windows Chrome）
