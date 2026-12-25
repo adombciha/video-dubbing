@@ -358,3 +358,89 @@ def test_file_errors_show_the_reason_without_the_path(monkeypatch, demo, tmp_pat
         handler(demo, "render")(render_job_obj, rows, None)
     assert "無法讀寫檔案" in caught.value.message and expected_detail in caught.value.message
     assert "/secret" not in caught.value.message
+
+
+def failed_prepare(tmp_path, generator):
+    """Consume a failing prepare; return the page status and the raised error."""
+    assert next(generator)[0] is None
+    failed = next(generator)
+    assert failed[0] is None and failed[1] == [] and failed[3:] == (None,) * 4
+    with pytest.raises(gr.Error) as caught:
+        next(generator)
+    assert failed[2] == f"處理失敗：{caught.value.message}"
+    assert str(tmp_path) not in failed[2]
+    return failed[2], caught.value
+
+
+def test_prepare_disk_full_while_copying_the_video_through_pipeline(monkeypatch, tmp_path):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+
+    def full(source, target):
+        raise OSError(errno.ENOSPC, "No space left on device", str(target))
+
+    monkeypatch.setattr(dubbing, "probe_video", lambda *args: 4)
+    monkeypatch.setattr(shutil, "copyfile", full)
+    demo = app.build_app(Settings(output_root=tmp_path / "jobs"))
+    generator = handler(demo, "prepare")(str(original), "中文 → 英文", lambda *_: None)
+    status, error = failed_prepare(tmp_path, generator)
+    assert "磁碟空間不足" in status and "DUBBING_OUTPUT_DIR" in status
+    assert error.__cause__.errno == errno.ENOSPC
+
+
+def test_prepare_unusable_job_folder_shows_the_reason_without_the_path(monkeypatch, tmp_path):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    blocked = tmp_path / "jobs"
+    blocked.write_text("not a folder")
+    monkeypatch.setattr(dubbing, "probe_video", lambda *args: 4)
+    demo = app.build_app(Settings(output_root=blocked))
+    generator = handler(demo, "prepare")(str(original), "中文 → 英文", lambda *_: None)
+    status, error = failed_prepare(tmp_path, generator)
+    assert "無法讀寫檔案：File exists" in status
+    assert isinstance(error.__cause__, FileExistsError)
+
+
+def test_render_missing_job_folder_shows_the_reason_without_the_path(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "cosyvoice3.yaml").write_text("")
+    folder = tmp_path / "removed"
+    folder.mkdir()
+    job = Job(folder, folder / "original.mp4", folder / "original.wav", 4, "zh", "en",
+              [Segment(1, 0, 3, "原文", "Old translation")])
+    rows = app.table_rows(job)
+    demo = app.build_app(Settings(cosyvoice_model=model))
+    # The folder disappears right after the edits are saved, so the real render_job fails.
+    save = job.save
+
+    def save_then_remove():
+        save()
+        shutil.rmtree(folder)
+
+    job.save = save_then_remove
+    with pytest.raises(gr.Error) as caught:
+        handler(demo, "render")(job, rows, None, lambda *_: None)
+    assert caught.value.message == "無法讀寫檔案：No such file or directory"
+    assert isinstance(caught.value.__cause__, FileNotFoundError)
+
+
+def test_retranslate_succeeds_after_space_is_freed(monkeypatch, tmp_path):
+    content = json.dumps({"segments": [{"id": 1, "text": "New translation"}]})
+    job, retranslate = retranslate_with(tmp_path, FakeOllama({"message": {"content": content}}))
+    job.save()
+    before = (tmp_path / "job.json").read_bytes()
+
+    def full(path, *args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+    with monkeypatch.context() as disk:
+        disk.setattr(Path, "write_text", full)
+        with pytest.raises(gr.Error, match="磁碟空間不足"):
+            retranslate(lambda *_: None)
+    assert (tmp_path / "job.json").read_bytes() == before
+
+    output = retranslate(lambda *_: None)
+    assert output[1][0][2:] == ["修正後的原文", "New translation"]
+    saved = json.loads((tmp_path / "job.json").read_text(encoding="utf-8"))
+    assert saved["segments"][0]["target"] == "New translation"
