@@ -407,6 +407,35 @@ def test_failed_retranslate_keeps_results_of_the_previous_render(monkeypatch, tm
     assert page[render_fn.outputs[1]][0][3] == "Old translation"
 
 
+def test_retranslate_keeps_earlier_files_and_a_new_render_shows_results_again(monkeypatch, tmp_path):
+    content = json.dumps({"segments": [{"id": 1, "text": "New translation"}]})
+    files = [tmp_path / name for name in ("dubbed.mp4", "translated.srt", "source.srt")]
+    for path in files:
+        path.write_bytes(path.name.encode())
+    job, rows, render_fn, retranslate_fn, _ = rendered_page(
+        monkeypatch, tmp_path, FakeOllama({"message": {"content": content}}),
+    )
+
+    new_rows = retranslate_fn.fn(job, rows, lambda *_: None)[1]
+    assert [path.read_bytes() for path in files] == [path.name.encode() for path in files]
+
+    rerendered = render_fn.fn(job, new_rows, None, lambda *_: None)
+    assert all(value is not None for value in rerendered[2:6])
+
+
+def test_retranslate_that_cannot_save_the_job_reports_an_error_and_updates_nothing(monkeypatch, tmp_path):
+    job, rows, _, retranslate_fn, _ = rendered_page(
+        monkeypatch, tmp_path, FakeOllama({"message": {"content": "unused"}}),
+    )
+
+    def full_disk(self):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(Job, "save", full_disk)
+    with pytest.raises(gr.Error, match="磁碟空間不足"):
+        retranslate_fn.fn(job, rows, lambda *_: None)
+
+
 def app_with_fake_media(monkeypatch, tmp_path, fake):
     original = tmp_path / "demo.mp4"
     original.write_bytes(b"video")
