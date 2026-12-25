@@ -779,6 +779,115 @@ def test_real_ffmpeg_timing_and_browser_compatible_mux(tmp_path, monkeypatch, ne
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg and ffprobe required")
+@pytest.mark.parametrize("offset", [0, 2])
+def test_prepare_keeps_audio_start_offset(tmp_path, monkeypatch, offset):
+    settings = replace(
+        Settings(),
+        output_root=tmp_path / "jobs",
+        ollama_opener=FakeOllama(translation_response([{"id": 1, "text": "Hello"}])),
+    )
+    video = tmp_path / f"offset-{offset}.mp4"
+    d.run_command([
+        settings.ffmpeg, "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=4",
+        "-itsoffset", str(offset), "-f", "lavfi", "-i", f"sine=frequency=440:duration={4 - offset}",
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(video),
+    ])
+    real_run = d.run_command
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            d.atomic_json(Path(command[4]), [{"id": 1, "start": 2.5, "end": 3.5, "source": "你好"}])
+            return ""
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(d, "run_command", run)
+    job = d.prepare_video(str(video), "中文 → 英文", settings)
+    with wave.open(str(job.audio), "rb") as audio:
+        assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 16000)
+        frames = audio.getnframes()
+        samples = array.array("h", audio.readframes(frames))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    assert abs(frames / 16000 - 4) < 0.1
+    first_sound = next(index for index, sample in enumerate(samples) if abs(sample) > 1000)
+    assert abs(first_sound / 16000 - offset) < 0.1
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg and ffprobe required")
+@pytest.mark.parametrize("audio_input, audio_filter, output_options, seconds, sounding", [
+    pytest.param(["-itsoffset", "1.5"], "atrim=end=4", [], 4, [(1.5, 4)], id="late-track-in-mkv"),
+    pytest.param([], "atrim=end=2", [], 2, [(0, 2)], id="early-end-is-not-padded"),
+    pytest.param([], "aselect='not(between(t,1,2))'", [], 4, [(0, 1), (2, 4)], id="gap-inside-track"),
+    pytest.param([], "anull", ["-output_ts_offset", "10"], 4, [(0, 4)], id="whole-file-starts-late"),
+])
+def test_prepare_places_speech_on_the_picture_timeline(
+    tmp_path, monkeypatch, audio_input, audio_filter, output_options, seconds, sounding,
+):
+    settings = replace(
+        Settings(),
+        output_root=tmp_path / "jobs",
+        ollama_opener=FakeOllama(translation_response([{"id": 1, "text": "Hello"}])),
+    )
+    video = tmp_path / "timeline.mkv"
+    d.run_command([
+        settings.ffmpeg, "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=4",
+        *audio_input, "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+        "-map", "0:v:0", "-map", "1:a:0", "-af", audio_filter,
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", *output_options, str(video),
+    ])
+    real_run = d.run_command
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            d.atomic_json(Path(command[4]), [{"id": 1, "start": 0.5, "end": 1.5, "source": "你好"}])
+            return ""
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(d, "run_command", run)
+    job = d.prepare_video(str(video), "中文 → 英文", settings)
+    with wave.open(str(job.audio), "rb") as audio:
+        samples = array.array("h", audio.readframes(audio.getnframes()))
+    if sys.byteorder != "little":
+        samples.byteswap()
+    assert abs(len(samples) / 16000 - seconds) < 0.1
+    # Loudness per 0.1 s block; blocks near an edge of the expected sound are ignored.
+    for block in range(len(samples) // 1600):
+        middle = (block + 0.5) * 0.1
+        if any(abs(middle - edge) < 0.15 for span in sounding for edge in span):
+            continue
+        loud = max(map(abs, samples[block * 1600:(block + 1) * 1600])) > 1000
+        assert loud == any(start < middle < end for start, end in sounding), f"at {middle:.2f} s"
+
+
+def test_prepare_extracts_audio_on_the_video_timeline(monkeypatch, tmp_path):
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video bytes")
+    fake = FakeOllama(translation_response([{"id": 1, "text": "Hello"}]))
+    settings = replace(Settings(), output_root=tmp_path / "jobs", ollama_opener=fake)
+    monkeypatch.setattr(d, "probe_video", lambda *args: 4)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        if "transcribe" in command:
+            d.atomic_json(Path(command[4]), [{"id": 1, "start": 0.5, "end": 3.5, "source": "你好"}])
+        else:
+            make_wav(Path(command[-1]), 4)
+        return ""
+
+    monkeypatch.setattr(d, "run_command", run)
+    d.prepare_video(str(original), "中文 → 英文", settings)
+    extract = next(command for command in commands if "transcribe" not in command)
+    assert extract[extract.index("-af") + 1] == "aresample=async=1:first_pts=0"
+    assert extract[extract.index("-map") + 1] == "0:a:0"
+    assert extract[extract.index("-ac") + 1] == "1"
+    assert extract[extract.index("-ar") + 1] == "16000"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg and ffprobe required")
 def test_real_corrupt_and_audio_free_videos_are_rejected(tmp_path):
     settings = Settings()
     corrupt = tmp_path / "corrupt.mp4"
