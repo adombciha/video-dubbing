@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import http.client
+import io
 import json
 import shutil
 import sys
@@ -416,6 +417,76 @@ def test_environment_check_reports_a_malformed_ollama_url(monkeypatch, tmp_path)
     name, ready, detail = dubbing.check_environment(settings)[-1]
     assert (name, ready) == ("Ollama", False)
     assert "OLLAMA_URL" in detail
+
+
+def test_environment_status_button_formats_malformed_ollama_url(monkeypatch, tmp_path):
+    monkeypatch.setattr(dubbing, "run_command", lambda *args, **kwargs: "ok")
+    settings = Settings(ollama_url="http://localhost：11434", whisper_model=str(tmp_path),
+                        cosyvoice_root=tmp_path, cosyvoice_model=tmp_path)
+    demo = app.build_app(settings)
+    result = handler(demo, "environment_status")()
+    assert "[待設定] Ollama：" in result and "OLLAMA_URL" in result
+
+
+def test_environment_check_reports_broken_http_reply_as_ollama_not_ready(monkeypatch, tmp_path):
+    class FailingBody(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b"x", 9)
+
+    monkeypatch.setattr(dubbing, "run_command", lambda *args, **kwargs: "ok")
+    settings = Settings(ollama_opener=lambda *args, **kwargs: FailingBody(),
+                        whisper_model=str(tmp_path), cosyvoice_root=tmp_path, cosyvoice_model=tmp_path)
+    name, ready, detail = dubbing.check_environment(settings)[-1]
+    assert (name, ready) == ("Ollama", False)
+    assert "Ollama 請求失敗" in detail and "IncompleteRead" in detail
+
+
+def test_prepare_keeps_first_batch_when_second_batch_drops_mid_answer(monkeypatch, tmp_path):
+    class FailingBody(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b"x", 9)
+
+    original = tmp_path / "demo.mp4"
+    original.write_bytes(b"video")
+    transcript = [{"id": n, "start": float(n), "end": n + 0.5, "source": f"第 {n} 句"} for n in range(1, 14)]
+    first_batch = json.dumps({"segments": [{"id": n, "text": f"Line {n}"} for n in range(1, 13)]})
+    calls = 0
+
+    def opener(request, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return io.BytesIO(json.dumps({"message": {"content": first_batch}}).encode("utf-8"))
+        return FailingBody()
+
+    def run(command, **kwargs):
+        if "transcribe" in command:
+            dubbing.atomic_json(Path(command[4]), transcript)
+        else:
+            Path(command[-1]).write_bytes(b"audio")
+
+    monkeypatch.setattr(dubbing, "probe_video", lambda *args: 20)
+    monkeypatch.setattr(dubbing, "run_command", run)
+    demo = app.build_app(Settings(output_root=tmp_path / "jobs", ollama_opener=opener))
+    job, rows, status, *outputs = list(handler(demo, "prepare")(str(original), "中文 → 英文", lambda *_: None))[-1]
+    assert job is not None
+    assert calls == 2
+    assert [row[2:] for row in rows] == [[f"第 {n} 句", f"Line {n}"] for n in range(1, 13)] + [["第 13 句", ""]]
+    assert outputs == [None] * 4
+    assert "IncompleteRead" in status and "依修正原文重新翻譯" in status
+    saved = json.loads((job.folder / "job.json").read_text(encoding="utf-8"))
+    assert [s["target"] for s in saved["segments"]] == [f"Line {n}" for n in range(1, 13)] + [""]
+
+
+def test_retranslate_reports_dropped_reply_and_keeps_existing_translation(tmp_path):
+    class FailingBody(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b"x", 9)
+
+    job, retranslate = retranslate_with(tmp_path, lambda *args, **kwargs: FailingBody())
+    with pytest.raises(gr.Error, match="Ollama 請求失敗"):
+        retranslate(lambda *_: None)
+    assert job.segments[0].target == "Old translation"
 
 
 def test_retranslate_after_failed_prepare_does_not_recognize_again(monkeypatch, tmp_path):

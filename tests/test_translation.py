@@ -406,3 +406,86 @@ def test_ollama_http_error_with_unreadable_body_keeps_the_status(read_error):
     with pytest.raises(DubbingError, match="HTTP 500.*Server Error") as exc:
         translation.ollama_request(Settings(ollama_opener=Mock(side_effect=error)), "/api/tags")
     assert exc.value.__cause__ is error
+
+
+class FailingBody(io.BytesIO):
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def read(self, *args):
+        raise self.error
+
+
+@pytest.mark.parametrize("kind", ["incomplete_read", "bad_status_line", "invalid_url", "http_error_bad_body"])
+def test_request_translation_does_not_retry_broken_http_replies(kind):
+    if kind == "incomplete_read":
+        opener = Mock(side_effect=lambda *args, **kwargs: FailingBody(http.client.IncompleteRead(b"x", 9)))
+    elif kind == "bad_status_line":
+        opener = Mock(side_effect=http.client.BadStatusLine("SSH-2.0"))
+    elif kind == "invalid_url":
+        opener = Mock(side_effect=http.client.InvalidURL("nonnumeric port: '1143a'"))
+    else:
+        http_err = urllib.error.HTTPError(
+            "http://ollama/api/chat", 500, "Server Error", None,
+            FailingBody(http.client.IncompleteRead(b"x", 9)),
+        )
+        opener = Mock(side_effect=http_err)
+
+    on_repeat_limit, on_invalid, on_think_unsupported = Mock(), Mock(), Mock()
+    with pytest.raises(DubbingError):
+        translation.request_translation(
+            Settings(ollama_opener=opener),
+            "user",
+            translation.TranslationAttempt("system", json.loads),
+            keep_alive=0,
+            invalid_message="bad answer ({reason})",
+            on_repeat_limit=on_repeat_limit,
+            on_invalid=on_invalid,
+            on_think_unsupported=on_think_unsupported,
+        )
+    assert opener.call_count == 1
+    on_repeat_limit.assert_not_called()
+    on_invalid.assert_not_called()
+    on_think_unsupported.assert_not_called()
+
+
+def test_ollama_request_does_not_swallow_assertion_errors():
+    fake = FakeOllama()
+    with pytest.raises(AssertionError, match="unexpected Ollama call"):
+        translation.ollama_request(Settings(ollama_opener=fake), "/api/tags")
+
+    error = urllib.error.HTTPError(
+        "http://ollama/api/tags", 500, "Server Error", None,
+        FailingBody(AssertionError("unexpected body read")),
+    )
+    with pytest.raises(AssertionError, match="unexpected body read"):
+        translation.ollama_request(Settings(ollama_opener=Mock(side_effect=error)), "/api/tags")
+
+
+def test_ollama_request_closes_response_when_body_read_drops():
+    body = FailingBody(http.client.IncompleteRead(b"x", 9))
+    with pytest.raises(DubbingError, match="Ollama 請求失敗"):
+        translation.ollama_request(Settings(ollama_opener=Mock(return_value=body)), "/api/tags")
+    assert body.closed is True
+
+
+@pytest.mark.parametrize("reason, expected", [
+    ("model does not support think", "think_unsupported"),
+    ("Bad Request", None),
+])
+def test_ollama_http_error_with_unreadable_body_classifies_from_reason(reason, expected):
+    body = FailingBody(http.client.IncompleteRead(b"x", 9))
+    error = urllib.error.HTTPError("http://ollama/api/chat", 400, reason, None, body)
+    with pytest.raises(DubbingError, match=f"HTTP 400.*{reason}") as exc:
+        translation.ollama_request(Settings(ollama_opener=Mock(side_effect=error)), "/api/chat")
+    assert exc.value.__cause__ is error
+    assert translation.classify_ollama_error(exc.value) == expected
+    assert body.closed is True
+
+
+def test_ollama_request_wraps_unparsable_url_value_error_as_cause():
+    with pytest.raises(DubbingError, match="OLLAMA_URL") as exc:
+        translation.ollama_request(Settings(ollama_url="http://[::1:11434", ollama_opener=FakeOllama()), "/api/tags")
+    assert isinstance(exc.value.__cause__, ValueError)
+    assert translation.classify_ollama_error(exc.value) is None

@@ -1,5 +1,6 @@
 import asyncio
 import http.client
+import io
 import json
 import shutil
 import socket
@@ -672,3 +673,85 @@ def test_live_translate_reports_a_dropped_reply_as_dubbing_error():
         engine.translate("Hello")
     engine.ollama_loaded = True
     engine.close()
+
+
+def _fake_whisper(text="Hello"):
+    whisper = Mock()
+    whisper.transcribe.return_value = ([SimpleNamespace(text=text)], None)
+    return whisper
+
+
+def test_websocket_reports_bad_status_line_on_open_and_closes_cleanly(monkeypatch):
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    whisper = _fake_whisper()
+    monkeypatch.setattr(live, "load_whisper", lambda *args: whisper)
+    opener = Mock(side_effect=http.client.BadStatusLine("SSH-2.0"))
+    with TestClient(live.create_app(Settings(ollama_opener=opener))) as app:
+        with connect(app) as ws:
+            ws.send_json({"source": "en", "target": "zh"})
+            assert ws.receive_json()["type"] == "loading"
+            error = ws.receive_json()
+            assert error["type"] == "error"
+            assert "Ollama 請求失敗" in error["message"] and "SSH-2.0" in error["message"]
+    whisper.model.unload_model.assert_called_once()
+
+
+def test_websocket_reports_malformed_ollama_url_on_open_without_calling_opener(monkeypatch):
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    whisper = _fake_whisper()
+    monkeypatch.setattr(live, "load_whisper", lambda *args: whisper)
+    fake = FakeOllama()
+    with TestClient(live.create_app(Settings(ollama_url="http://localhost：11434", ollama_opener=fake))) as app:
+        with connect(app) as ws:
+            ws.send_json({"source": "en", "target": "zh"})
+            assert ws.receive_json()["type"] == "loading"
+            error = ws.receive_json()
+            assert error["type"] == "error" and "OLLAMA_URL" in error["message"]
+    assert fake.calls == []
+    whisper.model.unload_model.assert_called_once()
+
+
+def test_websocket_reports_mid_answer_incomplete_read_and_closes_even_if_release_drops(monkeypatch):
+    class FailingBody(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b"x", 9)
+
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    whisper = _fake_whisper("Hello")
+    monkeypatch.setattr(live, "load_whisper", lambda *args: whisper)
+    calls = []
+
+    def opener(request, timeout=None):
+        calls.append(request.full_url)
+        if request.full_url.endswith("/api/ps"):
+            return io.BytesIO(b'{"models": []}')
+        if request.full_url.endswith("/api/generate") and len(calls) <= 3:
+            return io.BytesIO(b'{"done": true}')
+        return FailingBody()
+
+    with TestClient(live.create_app(Settings(ollama_opener=opener))) as app:
+        with connect(app) as ws:
+            ws.send_json({"source": "en", "target": "zh"})
+            assert ws.receive_json()["type"] == "loading"
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_bytes(bytes(live.MIN_PCM_BYTES))
+            error = ws.receive_json()
+            assert error["type"] == "error"
+            assert "Ollama 請求失敗" in error["message"] and "IncompleteRead" in error["message"]
+    assert any(url.endswith("/api/chat") for url in calls)
+    assert sum(url.endswith("/api/chat") for url in calls) == 1
+    whisper.model.unload_model.assert_called_once()
+
+
+def test_live_close_resets_ollama_loaded_when_release_body_drops():
+    class FailingBody(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b"x", 9)
+
+    engine = live.LiveEngine(Settings(ollama_opener=lambda *args, **kwargs: FailingBody()), "en", "zh")
+    engine.ollama_loaded = True
+    engine.close()
+    assert engine.ollama_loaded is False
