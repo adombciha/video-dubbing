@@ -7,10 +7,12 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import gradio as gr
+import httpx
 import pytest
-from gradio import processing_utils
+from gradio import http_server, processing_utils
 from gradio.context import LocalContext
 from gradio.exceptions import InvalidPathError
 from gradio.state_holder import SessionState
@@ -367,6 +369,39 @@ def test_https_startup_requires_certificate_and_key_together(monkeypatch, demo, 
         app.main()
     assert exc.value.code == 2
     assert calls == []
+
+
+def test_https_launch_survives_an_untrusted_certificate(monkeypatch, demo, tmp_path):
+    """Real Gradio launch(); only the TLS server and its requests to itself are faked."""
+    url = "https://localhost:7860/"
+    started = []
+
+    def self_request(target, verify=True, **kwargs):
+        if verify:
+            raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] self-signed certificate")
+        return httpx.Response(200, request=httpx.Request("GET", target))
+
+    def start_server(**kwargs):
+        started.append(kwargs)
+        return "0.0.0.0", 7860, url, mock.Mock()
+
+    monkeypatch.setattr(http_server, "start_server", start_server)
+    monkeypatch.setattr(httpx, "get", self_request)
+    monkeypatch.setattr(httpx, "head", self_request)
+    monkeypatch.setattr(demo, "block_thread", lambda: None)
+    monkeypatch.setattr(demo, "analytics_enabled", False)
+    monkeypatch.setattr(app, "build_app", lambda: demo)
+    monkeypatch.setattr(sys, "argv", ["app.py", "--host", "0.0.0.0", "--ssl-certfile", str(tmp_path / "cert.pem"),
+                                      "--ssl-keyfile", str(tmp_path / "key.pem")])
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    try:
+        app.main()
+        assert started[0]["ssl_certfile"] == str(tmp_path / "cert.pem")
+        assert demo.local_url == url
+        assert demo.share is False
+    finally:
+        demo.close()
 
 
 def retranslate_with(tmp_path, fake):
