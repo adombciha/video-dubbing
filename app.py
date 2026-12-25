@@ -91,6 +91,9 @@ def build_app(settings=None):
             apply_edits(job, rows)
             before = {segment.id: segment.target for segment in job.segments}
             video, translated, source = render_job(job, reference, settings, progress)
+            # Gradio only delivers files under the cwd or temp folder; allow just these results, because
+            # DUBBING_OUTPUT_DIR may hold other files and the page may be open to the LAN.
+            demo.allowed_paths = [*demo.allowed_paths, str(video), str(translated), str(source)]
             changed = [str(segment.id) for segment in job.segments if segment.target != before[segment.id]]
             status = "配音完成。可播放預覽，或下載影片與字幕。"
             if changed:
