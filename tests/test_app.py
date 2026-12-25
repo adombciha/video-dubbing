@@ -367,6 +367,75 @@ def test_retranslate_shows_ollama_failure_and_keeps_the_old_translation(tmp_path
     assert job.segments[0].target == "Old translation"
 
 
+def rendered_page(monkeypatch, tmp_path, fake):
+    job = Job(tmp_path, tmp_path / "original.mp4", tmp_path / "original.wav", 4, "zh", "en",
+              [Segment(1, 0, 3, "原文", "Old translation")])
+    results = (tmp_path / "dubbed.mp4", tmp_path / "translated.srt", tmp_path / "source.srt")
+    monkeypatch.setattr(app, "render_job", lambda *a: results)
+    demo = app.build_app(Settings(ollama_opener=fake))
+    render_fn = next(fn for fn in demo.fns.values() if fn.fn.__name__ == "render")
+    retranslate_fn = next(fn for fn in demo.fns.values() if fn.fn.__name__ == "retranslate")
+    rows = app.table_rows(job)
+    render_result = render_fn.fn(job, rows, None, lambda *_: None)
+    assert len(render_result) == len(render_fn.outputs)
+    return job, rows, render_fn, retranslate_fn, dict(zip(render_fn.outputs, render_result))
+
+
+def test_retranslate_clears_results_of_the_previous_render(monkeypatch, tmp_path):
+    content = json.dumps({"segments": [{"id": 1, "text": "New translation"}]})
+    job, rows, render_fn, retranslate_fn, page = rendered_page(
+        monkeypatch, tmp_path, FakeOllama({"message": {"content": content}}),
+    )
+    result_components = render_fn.outputs[2:6]
+    assert all(page[component] is not None for component in result_components)
+
+    retranslate_result = retranslate_fn.fn(job, rows, lambda *_: None)
+    assert len(retranslate_result) == len(retranslate_fn.outputs)
+    page.update(zip(retranslate_fn.outputs, retranslate_result))
+    assert all(page[component] is None for component in result_components)
+    assert page[render_fn.outputs[1]][0][3] == "New translation"
+    assert "重新產生配音" in page[render_fn.outputs[-1]]
+
+
+def test_failed_retranslate_keeps_results_of_the_previous_render(monkeypatch, tmp_path):
+    job, rows, render_fn, retranslate_fn, page = rendered_page(
+        monkeypatch, tmp_path, FakeOllama((500, "model runner stopped")),
+    )
+    with pytest.raises(gr.Error, match="model runner stopped"):
+        retranslate_fn.fn(job, rows, lambda *_: None)
+    assert all(page[component] is not None for component in render_fn.outputs[2:6])
+    assert page[render_fn.outputs[1]][0][3] == "Old translation"
+
+
+def test_retranslate_keeps_earlier_files_and_a_new_render_shows_results_again(monkeypatch, tmp_path):
+    content = json.dumps({"segments": [{"id": 1, "text": "New translation"}]})
+    files = [tmp_path / name for name in ("dubbed.mp4", "translated.srt", "source.srt")]
+    for path in files:
+        path.write_bytes(path.name.encode())
+    job, rows, render_fn, retranslate_fn, _ = rendered_page(
+        monkeypatch, tmp_path, FakeOllama({"message": {"content": content}}),
+    )
+
+    new_rows = retranslate_fn.fn(job, rows, lambda *_: None)[1]
+    assert [path.read_bytes() for path in files] == [path.name.encode() for path in files]
+
+    rerendered = render_fn.fn(job, new_rows, None, lambda *_: None)
+    assert all(value is not None for value in rerendered[2:6])
+
+
+def test_retranslate_that_cannot_save_the_job_reports_an_error_and_updates_nothing(monkeypatch, tmp_path):
+    job, rows, _, retranslate_fn, _ = rendered_page(
+        monkeypatch, tmp_path, FakeOllama({"message": {"content": "unused"}}),
+    )
+
+    def full_disk(self):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(Job, "save", full_disk)
+    with pytest.raises(gr.Error, match="磁碟空間不足"):
+        retranslate_fn.fn(job, rows, lambda *_: None)
+
+
 def app_with_fake_media(monkeypatch, tmp_path, fake):
     original = tmp_path / "demo.mp4"
     original.write_bytes(b"video")

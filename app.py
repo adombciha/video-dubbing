@@ -80,7 +80,7 @@ def build_app(settings=None):
             apply_edits(job, rows)
             translate_segments(job.segments, job.target_language, settings, progress)
             job.save()
-            return job, table_rows(job), "已依修正後的原文重新翻譯，請再次校對。"
+            return job, table_rows(job), "已依修正後的原文重新翻譯，請再次校對，然後重新產生配音。", None, None, None, None
         except (DubbingError, OSError) as exc:
             raise gr.Error(error_message(exc)) from exc
 
@@ -142,7 +142,8 @@ def build_app(settings=None):
             concurrency_id="models", concurrency_limit=1, api_name=False,
         )
         translate_button.click(
-            retranslate, inputs=[job, rows], outputs=[job, rows, status],
+            retranslate, inputs=[job, rows],
+            outputs=[job, rows, status, preview, download_video, download_translation, download_source],
             concurrency_id="models", concurrency_limit=1, api_name=False,
         )
         render_button.click(
