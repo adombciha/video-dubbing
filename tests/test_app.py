@@ -8,7 +8,9 @@ from pathlib import Path
 
 import gradio as gr
 import pytest
+from gradio import processing_utils
 from gradio.context import LocalContext
+from gradio.exceptions import InvalidPathError
 from gradio.state_holder import SessionState
 
 import app
@@ -113,6 +115,184 @@ def test_render_keeps_existing_allowed_paths(monkeypatch, demo, tmp_path):
     demo.allowed_paths = ["/some/existing/path"]
     handler(demo, "render")(job, app.table_rows(job), None)
     assert "/some/existing/path" in demo.allowed_paths
+
+
+def deliver_output(demo, fn, output):
+    """Run Gradio's postprocessing inside an isolated context."""
+    async def run():
+        LocalContext.blocks.set(demo)
+        return await demo.postprocess_data(fn, list(output), SessionState(demo))
+
+    return asyncio.run(run())
+
+
+def check_allowed_with_demo(demo, path):
+    """Run Gradio's path gate for a launched app inside an isolated context."""
+    async def run():
+        LocalContext.blocks.set(demo)
+        processing_utils._check_allowed(path, False)
+
+    asyncio.run(run())
+
+
+def test_render_replaces_allowed_paths_without_mutating_existing_list(monkeypatch, demo, tmp_path):
+    job = Job(tmp_path, Path("input.mp4"), Path("input.wav"), 4, "en", "zh", [Segment(1, 0, 3, "Hi", "你好")])
+    results = (tmp_path / "dubbed.mp4", tmp_path / "translated.srt", tmp_path / "source.srt")
+    monkeypatch.setattr(app, "render_job", lambda *a: results)
+    existing = ["/some/existing/path"]
+    demo.allowed_paths = existing
+    handler(demo, "render")(job, app.table_rows(job), None)
+    assert existing == ["/some/existing/path"]
+    assert demo.allowed_paths is not existing
+    assert demo.allowed_paths == ["/some/existing/path", *map(str, results)]
+
+
+@pytest.mark.parametrize("exc,raises_error", [
+    (SpeechTimingError("已自動縮句並重新配音兩輪，仍需調整"), False),
+    (DubbingError("render failed"), True),
+    (OSError(errno.ENOSPC, "No space left on device", "/secret/dubbed.mp4"), True),
+])
+def test_failed_render_does_not_expand_allowed_paths(monkeypatch, demo, tmp_path, exc, raises_error):
+    job = Job(tmp_path, Path("input.mp4"), Path("input.wav"), 4, "zh", "en",
+              [Segment(1, 0, 3, "原文", "Translation")])
+
+    def fail(*args):
+        raise exc
+
+    monkeypatch.setattr(app, "render_job", fail)
+    existing = ["/some/existing/path"]
+    demo.allowed_paths = existing
+    if raises_error:
+        with pytest.raises(gr.Error):
+            handler(demo, "render")(job, app.table_rows(job), None)
+    else:
+        output = handler(demo, "render")(job, app.table_rows(job), None)
+        assert output[2:6] == (None,) * 4
+    assert demo.allowed_paths is existing
+    assert demo.allowed_paths == ["/some/existing/path"]
+
+
+def test_apply_edits_failure_in_render_does_not_expand_allowed_paths(monkeypatch, demo, tmp_path):
+    job = Job(tmp_path, Path("input.mp4"), Path("input.wav"), 4, "zh", "en",
+              [Segment(1, 0, 3, "原文", "Translation")])
+    called = []
+    monkeypatch.setattr(app, "render_job", lambda *a: called.append(a))
+    existing = ["/some/existing/path"]
+    demo.allowed_paths = existing
+    with pytest.raises(gr.Error, match="原文不可空白"):
+        handler(demo, "render")(job, [["1", "0.00–3.00 秒", "", "Translation"]], None)
+    assert called == []
+    assert demo.allowed_paths is existing
+    assert demo.allowed_paths == ["/some/existing/path"]
+
+
+def test_render_outside_project_keeps_neighbor_files_blocked_by_gradio(monkeypatch, tmp_path):
+    system_temp = tmp_path / "system-temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
+    output_root = tmp_path / "jobs"
+    folder = output_root / "job-x" / "render-y"
+    folder.mkdir(parents=True)
+    results = (folder / "dubbed.mp4", folder / "translated.srt", folder / "source.srt")
+    for path, content in zip(results, (b"mp4", b"translated", b"source")):
+        path.write_bytes(content)
+    neighbors = (
+        folder / "original-segments.json",
+        folder.parent / "job.json",
+        output_root / "other.txt",
+    )
+    for path in neighbors:
+        path.write_text("private", encoding="utf-8")
+
+    job = Job(folder.parent, Path("input.mp4"), Path("input.wav"), 4, "en", "zh", [Segment(1, 0, 3, "Hi", "你好")])
+    monkeypatch.setattr(app, "render_job", lambda *a: results)
+    demo = app.build_app(Settings(output_root=output_root))
+    monkeypatch.setattr(demo, "has_launched", True)
+    handler(demo, "render")(job, app.table_rows(job), None)
+
+    for allowed in results:
+        check_allowed_with_demo(demo, allowed)
+    for blocked in neighbors:
+        with pytest.raises(InvalidPathError):
+            check_allowed_with_demo(demo, blocked)
+
+
+def test_multiple_renders_outside_project_keep_all_results_deliverable(monkeypatch, tmp_path):
+    system_temp = tmp_path / "system-temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
+    output_root = tmp_path / "jobs"
+    job_folder = output_root / "job-x"
+    render1 = job_folder / "render-1"
+    render2 = job_folder / "render-2"
+    render1.mkdir(parents=True)
+    render2.mkdir(parents=True)
+    results1 = (render1 / "dubbed.mp4", render1 / "translated.srt", render1 / "source.srt")
+    results2 = (render2 / "dubbed.mp4", render2 / "translated.srt", render2 / "source.srt")
+    for path, content in zip(results1, (b"mp4-1", b"translated-1", b"source-1")):
+        path.write_bytes(content)
+    for path, content in zip(results2, (b"mp4-2", b"translated-2", b"source-2")):
+        path.write_bytes(content)
+    private_files = (render1 / "original-segments.json", render2 / "original-segments.json")
+    for path in private_files:
+        path.write_text("[]", encoding="utf-8")
+
+    job = Job(job_folder, Path("input.mp4"), Path("input.wav"), 4, "en", "zh", [Segment(1, 0, 3, "Hi", "你好")])
+    demo = app.build_app(Settings(output_root=output_root))
+    monkeypatch.setattr(demo, "has_launched", True)
+    fn = next(f for f in demo.fns.values() if f.fn.__name__ == "render")
+
+    for results, expected in (
+        (results1, [b"mp4-1", b"mp4-1", b"translated-1", b"source-1"]),
+        (results2, [b"mp4-2", b"mp4-2", b"translated-2", b"source-2"]),
+    ):
+        monkeypatch.setattr(app, "render_job", lambda *a, r=results: r)
+        output = fn.fn(job, app.table_rows(job), None)
+        delivered = deliver_output(demo, fn, output)
+        assert [Path(item["path"]).read_bytes() for item in delivered[2:6]] == expected
+
+    for allowed in (*results1, *results2):
+        check_allowed_with_demo(demo, allowed)
+    for blocked in private_files:
+        with pytest.raises(InvalidPathError):
+            check_allowed_with_demo(demo, blocked)
+
+
+def test_render_outside_project_delivers_unicode_and_spaced_folder_names(monkeypatch, tmp_path):
+    system_temp = tmp_path / "system-temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
+    output_root = tmp_path / "配音 輸出"
+    folder = output_root / "job-1" / "render-1"
+    folder.mkdir(parents=True)
+    results = (folder / "dubbed.mp4", folder / "translated.srt", folder / "source.srt")
+    for path, content in zip(results, (b"mp4-u", b"translated-u", b"source-u")):
+        path.write_bytes(content)
+    sibling = folder / "original-segments.json"
+    sibling.write_text("[]", encoding="utf-8")
+
+    job = Job(folder.parent, Path("input.mp4"), Path("input.wav"), 4, "en", "zh", [Segment(1, 0, 3, "Hi", "你好")])
+    monkeypatch.setattr(app, "render_job", lambda *a: results)
+    demo = app.build_app(Settings(output_root=output_root))
+    monkeypatch.setattr(demo, "has_launched", True)
+    fn = next(f for f in demo.fns.values() if f.fn.__name__ == "render")
+    output = fn.fn(job, app.table_rows(job), None)
+    delivered = deliver_output(demo, fn, output)
+    assert [Path(item["path"]).read_bytes() for item in delivered[2:6]] == [b"mp4-u", b"mp4-u", b"translated-u", b"source-u"]
+    with pytest.raises(InvalidPathError):
+        check_allowed_with_demo(demo, sibling)
+
+
+def test_startup_does_not_pass_allowed_paths_to_launch(monkeypatch, demo, tmp_path):
+    calls = []
+    monkeypatch.setenv("DUBBING_OUTPUT_DIR", str(tmp_path / "external-jobs"))
+    monkeypatch.setattr(app, "build_app", lambda: demo)
+    monkeypatch.setattr(demo, "launch", lambda **kwargs: calls.append(kwargs))
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    app.main()
+    assert "allowed_paths" not in calls[0]
 
 
 def test_render_refreshes_edited_translations_and_explains_shortening(monkeypatch, demo, tmp_path):
