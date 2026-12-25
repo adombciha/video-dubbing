@@ -1,11 +1,15 @@
+import asyncio
 import errno
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import gradio as gr
 import pytest
+from gradio.context import LocalContext
+from gradio.state_holder import SessionState
 
 import app
 import dubbing
@@ -73,6 +77,42 @@ def test_render_provides_preview_and_separate_downloads(monkeypatch, demo, tmp_p
     output = handler(demo, "render")(job, rows, None)
     assert output[:2] == (job, rows)
     assert output[2:6] == (str(results[0]), str(results[0]), str(results[1]), str(results[2]))
+
+
+def test_render_delivers_files_from_a_job_folder_outside_the_project(monkeypatch, tmp_path):
+    # Gradio always allows the system temp folder, so move it away from tmp_path.
+    system_temp = tmp_path / "system-temp"
+    system_temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(system_temp))
+    folder = tmp_path / "jobs/job-x/render-y"
+    folder.mkdir(parents=True)
+    results = (folder / "dubbed.mp4", folder / "translated.srt", folder / "source.srt")
+    for path, content in zip(results, (b"mp4", b"translated", b"source")):
+        path.write_bytes(content)
+    (folder / "original-segments.json").write_text("[]")
+    job = Job(folder.parent, Path("input.mp4"), Path("input.wav"), 4, "en", "zh", [Segment(1, 0, 3, "Hi", "你好")])
+    monkeypatch.setattr(app, "render_job", lambda *a: results)
+    demo = app.build_app(Settings(output_root=tmp_path / "jobs"))
+    monkeypatch.setattr(demo, "has_launched", True)  # Gradio skips the path check before launch.
+    fn = next(f for f in demo.fns.values() if f.fn.__name__ == "render")
+    output = fn.fn(job, app.table_rows(job), None)
+
+    async def deliver():
+        LocalContext.blocks.set(demo)
+        return await demo.postprocess_data(fn, list(output), SessionState(demo))
+
+    delivered = asyncio.run(deliver())
+    assert [Path(item["path"]).read_bytes() for item in delivered[2:6]] == [b"mp4", b"mp4", b"translated", b"source"]
+    assert sorted(demo.allowed_paths) == sorted(map(str, results))
+
+
+def test_render_keeps_existing_allowed_paths(monkeypatch, demo, tmp_path):
+    job = Job(tmp_path, Path("input.mp4"), Path("input.wav"), 4, "en", "zh", [Segment(1, 0, 3, "Hi", "你好")])
+    results = (tmp_path / "dubbed.mp4", tmp_path / "translated.srt", tmp_path / "source.srt")
+    monkeypatch.setattr(app, "render_job", lambda *a: results)
+    demo.allowed_paths = ["/some/existing/path"]
+    handler(demo, "render")(job, app.table_rows(job), None)
+    assert "/some/existing/path" in demo.allowed_paths
 
 
 def test_render_refreshes_edited_translations_and_explains_shortening(monkeypatch, demo, tmp_path):
