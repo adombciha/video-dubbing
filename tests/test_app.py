@@ -3,6 +3,7 @@ import errno
 import http.client
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -891,3 +892,73 @@ def test_retranslate_succeeds_after_space_is_freed(monkeypatch, tmp_path):
     assert output[1][0][2:] == ["修正後的原文", "New translation"]
     saved = json.loads((tmp_path / "job.json").read_text(encoding="utf-8"))
     assert saved["segments"][0]["target"] == "New translation"
+
+
+def run_main(monkeypatch, fake_launch):
+    """Run app.main() with the real build_app(); only launch() is replaced."""
+    monkeypatch.setattr(gr.Blocks, "launch", fake_launch)
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    monkeypatch.delenv("DUBBING_USERNAME", raising=False)
+    monkeypatch.delenv("DUBBING_PASSWORD", raising=False)
+    app.main()
+
+
+def test_page_copies_are_removed_when_the_program_stops(monkeypatch, tmp_path):
+    monkeypatch.delenv("GRADIO_TEMP_DIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    folders = []
+
+    def fake_launch(self, **kwargs):
+        folder = Path(os.environ["GRADIO_TEMP_DIR"])
+        assert folder.is_dir()
+        assert {block.GRADIO_CACHE for block in self.blocks.values()} == {str(folder)}
+        (folder / "upload").mkdir()
+        (folder / "upload" / "me.mp4").write_bytes(b"private")
+        folders.append(folder)
+
+    run_main(monkeypatch, fake_launch)
+
+    assert len(folders) == 1
+    assert not folders[0].exists()
+    assert "GRADIO_TEMP_DIR" not in os.environ
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+def test_page_copies_are_removed_when_startup_or_shutdown_raises(monkeypatch, tmp_path, error):
+    monkeypatch.delenv("GRADIO_TEMP_DIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    folders = []
+
+    def fake_launch(self, **kwargs):
+        folder = Path(os.environ["GRADIO_TEMP_DIR"])
+        (folder / "me.mp4").write_bytes(b"private")
+        folders.append(folder)
+        raise error
+
+    with pytest.raises(error):
+        run_main(monkeypatch, fake_launch)
+
+    assert not folders[0].exists()
+    assert "GRADIO_TEMP_DIR" not in os.environ
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_custom_gradio_temp_dir_is_respected_and_only_our_folder_is_removed(monkeypatch, tmp_path, exists):
+    custom = tmp_path / "custom"
+    if exists:
+        custom.mkdir()
+        (custom / "other.txt").write_text("keep")
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(custom))
+    folders = []
+
+    def fake_launch(self, **kwargs):
+        folder = Path(os.environ["GRADIO_TEMP_DIR"])
+        assert folder.parent == custom and folder.is_dir()
+        folders.append(folder)
+
+    run_main(monkeypatch, fake_launch)
+
+    assert not folders[0].exists()
+    assert os.environ["GRADIO_TEMP_DIR"] == str(custom)
+    if exists:
+        assert (custom / "other.txt").read_text() == "keep"

@@ -3,6 +3,9 @@
 import argparse
 import errno
 import os
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
@@ -167,6 +170,28 @@ def build_app(settings=None):
     return demo.queue(default_concurrency_limit=1)
 
 
+@contextmanager
+def private_gradio_folder() -> Iterator[None]:
+    """Give this run its own Gradio folder and remove it at exit.
+
+    Gradio keeps copies of uploads and results there. Its delete_cache option is not enough: with a
+    browser tab still open, Ctrl+C ends the program before that cleanup runs.
+    """
+    previous = os.environ.get("GRADIO_TEMP_DIR")
+    if previous:
+        Path(previous).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="video-dubbing-", dir=previous or None,
+                                     ignore_cleanup_errors=True) as folder:
+        os.environ["GRADIO_TEMP_DIR"] = folder
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop("GRADIO_TEMP_DIR", None)
+            else:
+                os.environ["GRADIO_TEMP_DIR"] = previous
+
+
 def main():
     parser = argparse.ArgumentParser(description="地端影片配音")
     parser.add_argument("--host", default="127.0.0.1")
@@ -179,16 +204,18 @@ def main():
     username, password = os.getenv("DUBBING_USERNAME"), os.getenv("DUBBING_PASSWORD")
     if bool(username) != bool(password):
         parser.error("DUBBING_USERNAME 與 DUBBING_PASSWORD 必須一起設定。")
-    build_app().launch(
-        server_name=args.host, server_port=args.port, share=False,
-        auth=(username, password) if username else None,
-        ssl_certfile=str(args.ssl_certfile) if args.ssl_certfile else None,
-        ssl_keyfile=str(args.ssl_keyfile) if args.ssl_keyfile else None,
-        # Gradio requests its own local URL at startup; a self-signed or LAN certificate fails that check.
-        ssl_verify=False,
-        theme=gr.themes.Soft(primary_hue="indigo", font=["system-ui", "sans-serif"]), css=CSS,
-        max_file_size="1gb", show_error=False,
-    )
+    # build_app() belongs inside: each block reads GRADIO_TEMP_DIR when it is constructed.
+    with private_gradio_folder():
+        build_app().launch(
+            server_name=args.host, server_port=args.port, share=False,
+            auth=(username, password) if username else None,
+            ssl_certfile=str(args.ssl_certfile) if args.ssl_certfile else None,
+            ssl_keyfile=str(args.ssl_keyfile) if args.ssl_keyfile else None,
+            # Gradio requests its own local URL at startup; a self-signed or LAN certificate fails that check.
+            ssl_verify=False,
+            theme=gr.themes.Soft(primary_hue="indigo", font=["system-ui", "sans-serif"]), css=CSS,
+            max_file_size="1gb", show_error=False,
+        )
 
 
 if __name__ == "__main__":
