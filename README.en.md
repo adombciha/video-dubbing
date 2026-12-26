@@ -127,6 +127,8 @@ Each render writes performance data to two files: `render-*/cosyvoice-timing.jso
 
 The original video stays intact. A copy of it, segment text, synthesized speech, and finished output are saved under `data/jobs/job-*/`. Each dubbing retry creates a new `render-*` directory and keeps earlier results. Job data persists until you remove it. Close the app before manually deleting job directories you no longer need.
 
+While the app runs, the page keeps temporary copies of uploads and results in a `video-dubbing-*` folder under the system temp directory (or under `GRADIO_TEMP_DIR` if set). It is removed when you stop the app with Ctrl+C. If the app is killed or the terminal is closed directly, the folder may remain; delete it by hand once the app is no longer running. Earlier versions left copies in `/tmp/gradio`; if no other Gradio program uses that folder, you can delete it too.
+
 ## 5. Use an iPhone on the same Wi-Fi network
 
 `start.sh` enables local network connections.
