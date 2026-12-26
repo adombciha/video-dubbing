@@ -70,4 +70,5 @@
 - 新增 Ollama 回覆中斷、非 HTTP 回覆與 `OLLAMA_URL` 格式錯誤的測試，涵蓋 `ollama_request`、影片配音、環境檢查與即時字幕。
 - 新增重新翻譯的介面測試：成功後清除配音預覽與三個下載欄位、磁碟上的舊成品不變、再次配音後重新顯示結果；翻譯失敗時保留舊結果；`job.json` 因磁碟已滿存不進去時回報錯誤。
 - 新增 HTTPS 啟動測試：`launch()` 收到憑證、私鑰與 `ssl_verify=False`，且 `share=False`；憑證與私鑰只給一個時，在啟動前就被拒絕；另用真正的 Gradio `launch()`（伺服器與自我檢查請求是假的），確認未受信任的憑證不會讓啟動失敗。
-- `tests/test_cosyvoice_protocol.py` 新增 CosyVoice 斷管與錯誤回報測試：啟動錯誤發生在工作程序退出後仍能回報、無協定錯誤直接退出時顯示 `cosyvoice.log` 結尾、兩輪配音之間被中止時顯示退出與 log、工作程序仍存活但 `stdin` 寫入失敗時仍回報「無法傳送 CosyVoice 工作」，以及延遲退出、孫程序佔住 stdout、佇列已有 `done` 與關閉 `stdin` 引發 `ValueError` 的邊界情況。
+- `tests/test_cosyvoice_protocol.py` 新增真實 `cosyvoice_worker.py` 斷管與錯誤回報測試：啟動錯誤發生在工作程序退出後仍能回報、無協定錯誤直接退出時顯示 `cosyvoice.log` 結尾、兩輪配音之間被中止時顯示退出與 log，以及工作程序仍存活但 `stdin` 寫入失敗時仍回報「無法傳送 CosyVoice 工作」。
+- `tests/test_cosyvoice_session.py` 新增 `CosyVoiceSession` 單元邊界測試：啟動錯誤與兩輪配音之間的協定錯誤優先於送出失敗回報、寫入失敗後延遲退出、孫程序佔住 stdout 不長時間卡住、佇列已有 `done` 時不誤判成功，以及關閉 `stdin` 引發 `ValueError` 轉為 `DubbingError`。
