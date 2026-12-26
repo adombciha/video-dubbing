@@ -143,14 +143,23 @@ class CosyVoiceSession:
 
     def synthesize(self, request: Path) -> None:
         request = request.resolve()
+        if not self.ready:
+            self._receive("ready")
+            self.ready = True
         try:
             self.process.stdin.write(protocol.format_request(request))
             self.process.stdin.flush()
         except (OSError, ValueError) as exc:
+            try:
+                self.process.wait(timeout=min(self.timeout, 1.0))
+            except subprocess.TimeoutExpired:
+                pass
+            if self.process.poll() is not None:
+                if self.reader is not None:
+                    self.reader.join(timeout=min(self.timeout, 5.0))
+                if not self.responses.empty():
+                    self._receive("done", request)
             raise DubbingError(f"無法傳送 CosyVoice 工作；請查看 {self.folder / protocol.LOG_NAME}") from exc
-        if not self.ready:
-            self._receive("ready")
-            self.ready = True
         self._receive("done", request)
 
     def close(self, abort: bool = False) -> None:

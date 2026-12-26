@@ -41,6 +41,7 @@
 - 配音完成後按「依修正原文重新翻譯」，頁面會清除上一次的配音預覽與下載檔，避免下載到與表格譯文不符的影片與字幕。重新翻譯失敗時不清除，舊成品仍保留在工作資料夾。
 - 影片配音以 `--ssl-certfile`、`--ssl-keyfile` 啟用 HTTPS 時，自簽憑證不再讓程式在啟動時因憑證驗證失敗而結束。只略過 Gradio 啟動時對本機位址的自我檢查，瀏覽器仍會照常驗證憑證。
 - 影片配音用 Ctrl+C 停止後，網頁暫存的上傳影片、配音成品與字幕副本會刪除；先前這些副本一直留在 `/tmp/gradio`。現在每次執行使用自己的 `video-dubbing-*` 資料夾（位於系統暫存目錄或 `GRADIO_TEMP_DIR` 之下）。舊版本留下的副本不會自動刪除。
+- CosyVoice 工作程序在啟動時失敗，或在兩輪配音之間中止時，不再被 `BrokenPipeError` 覆蓋成「無法傳送 CosyVoice 工作」。`CosyVoiceSession.synthesize()` 現在先等 `ready` 再送出第一份請求；寫入 `stdin` 失敗且工作程序已結束時，會等讀取執行緒補齊回應並回報真實錯誤或 `cosyvoice.log` 結尾。
 
 ### Tests
 
@@ -69,3 +70,5 @@
 - 新增 Ollama 回覆中斷、非 HTTP 回覆與 `OLLAMA_URL` 格式錯誤的測試，涵蓋 `ollama_request`、影片配音、環境檢查與即時字幕。
 - 新增重新翻譯的介面測試：成功後清除配音預覽與三個下載欄位、磁碟上的舊成品不變、再次配音後重新顯示結果；翻譯失敗時保留舊結果；`job.json` 因磁碟已滿存不進去時回報錯誤。
 - 新增 HTTPS 啟動測試：`launch()` 收到憑證、私鑰與 `ssl_verify=False`，且 `share=False`；憑證與私鑰只給一個時，在啟動前就被拒絕；另用真正的 Gradio `launch()`（伺服器與自我檢查請求是假的），確認未受信任的憑證不會讓啟動失敗。
+- `tests/test_cosyvoice_protocol.py` 新增真實 `cosyvoice_worker.py` 斷管與錯誤回報測試：啟動錯誤發生在工作程序退出後仍能回報、無協定錯誤直接退出時顯示 `cosyvoice.log` 結尾、兩輪配音之間被中止時顯示退出與 log，以及工作程序仍存活但 `stdin` 寫入失敗時仍回報「無法傳送 CosyVoice 工作」。
+- `tests/test_cosyvoice_session.py` 新增 `CosyVoiceSession` 單元邊界測試：啟動錯誤與兩輪配音之間的協定錯誤優先於送出失敗回報、寫入失敗後延遲退出、孫程序佔住 stdout 不長時間卡住、佇列已有 `done` 時不誤判成功，以及關閉 `stdin` 引發 `ValueError` 轉為 `DubbingError`。

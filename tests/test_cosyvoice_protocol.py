@@ -303,3 +303,76 @@ def test_real_worker_startup_error_is_reported_by_session(tmp_path, fake_cosyvoi
     assert session.process.poll() is not None
     assert not session.reader.is_alive()
     assert session.log.closed
+
+
+def test_real_worker_startup_error_after_process_exit_is_still_reported(tmp_path, fake_cosyvoice_root):
+    (fake_cosyvoice_root / "cosyvoice/cli/cosyvoice.py").write_text(
+        'class AutoModel:\n'
+        '    def __init__(self, model_dir):\n'
+        '        raise RuntimeError("model dir corrupt")\n',
+        encoding="utf-8",
+    )
+    session = make_session(tmp_path, fake_cosyvoice_root)
+    with pytest.raises(DubbingError, match="model dir corrupt"), session as voice:
+        voice.process.wait(timeout=15)
+        voice.synthesize(write_request(tmp_path / "a"))
+    assert not session.reader.is_alive()
+    assert session.log.closed
+
+
+def test_real_worker_startup_exit_without_protocol_error_reports_log(tmp_path, fake_cosyvoice_root):
+    (fake_cosyvoice_root / "cosyvoice/cli/cosyvoice.py").write_text(
+        'import sys\n'
+        'print("fatal native crash", file=sys.stderr, flush=True)\n'
+        'sys.exit(2)\n',
+        encoding="utf-8",
+    )
+    session = make_session(tmp_path, fake_cosyvoice_root)
+    with pytest.raises(DubbingError) as exc_info, session as voice:
+        voice.process.wait(timeout=15)
+        voice.synthesize(write_request(tmp_path / "a"))
+    assert "CosyVoice 工作程序已結束" in str(exc_info.value)
+    assert "fatal native crash" in str(exc_info.value)
+    assert not session.reader.is_alive()
+    assert session.log.closed
+
+
+def test_real_worker_crash_between_rounds_reports_exit_and_log(tmp_path, fake_cosyvoice_root):
+    session = make_session(tmp_path, fake_cosyvoice_root)
+    with pytest.raises(DubbingError) as exc_info, session as voice:
+        voice.synthesize(write_request(tmp_path / "a"))
+        voice.process.kill()
+        voice.process.wait(timeout=5)
+        voice.synthesize(write_request(tmp_path / "b"))
+    assert "CosyVoice 工作程序已結束" in str(exc_info.value)
+    assert "Generated segment 2" in str(exc_info.value)
+    assert not session.reader.is_alive()
+    assert session.log.closed
+
+
+def test_synthesize_reports_send_error_when_stdin_fails_on_live_worker(tmp_path, fake_cosyvoice_root):
+    session = make_session(tmp_path, fake_cosyvoice_root)
+    session.timeout = 2
+
+    class BrokenStdin:
+        def write(self, _data):
+            raise OSError("pipe error")
+
+        def flush(self):
+            raise OSError("pipe error")
+
+        def close(self):
+            pass
+
+    with session as voice:
+        voice.synthesize(write_request(tmp_path / "a"))
+        real_stdin = voice.process.stdin
+        voice.process.stdin = BrokenStdin()
+        try:
+            assert voice.process.poll() is None
+            with pytest.raises(DubbingError, match="無法傳送 CosyVoice 工作"):
+                voice.synthesize(write_request(tmp_path / "b"))
+        finally:
+            voice.process.stdin = real_stdin
+    assert not session.reader.is_alive()
+    assert session.log.closed
