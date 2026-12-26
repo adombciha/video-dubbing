@@ -184,6 +184,8 @@ def main():
         auth=(username, password) if username else None,
         ssl_certfile=str(args.ssl_certfile) if args.ssl_certfile else None,
         ssl_keyfile=str(args.ssl_keyfile) if args.ssl_keyfile else None,
+        # Gradio requests its own local URL at startup; a self-signed or LAN certificate fails that check.
+        ssl_verify=False,
         theme=gr.themes.Soft(primary_hue="indigo", font=["system-ui", "sans-serif"]), css=CSS,
         max_file_size="1gb", show_error=False,
     )
